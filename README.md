@@ -182,6 +182,7 @@ names below are next to `bot.py`.
 | `BOT_DM_REJECT` | `I only talk in channels, not in private.` | NOTICE sent (once per 6 h per nick) to a stranger who DMs the bot; empty = none |
 | `BOT_USAGE_CMDS` | `0` | `1` = answer `!bolletta` / `!token` / `!usage`, see [Usage command](#usage-command-optional) |
 | `BOT_USAGE_CREDS` | `~/.claude/.credentials.json` | where that command reads Claude Code's OAuth token |
+| `BOT_USAGE_BUDGET` | — | a command printing the budget verdict as JSON `{"lines": [...]}`, led in that reply, see [Usage command](#usage-command-optional) |
 | `BOT_CONVERGE_SECS` | `120` | how often the joined channels are checked against `bot.startup`'s `JOIN`s, and the missing ones rejoined |
 | `BOT_LOG` | `bot.log` | raw traffic log, both directions |
 | `BOT_FIFO` | `bot.send` | command inbox |
@@ -247,6 +248,22 @@ The token is read on every call and never refreshed or stored by the bot.
 Leave it off unless the bot runs as the same user as the Claude Code session
 whose usage you want to see, and you are fine with the bot process reading
 that session's credentials.
+
+`BOT_USAGE_BUDGET` adds the budget: a command (split like a shell would, not
+run through one; 15 s at most) that prints one JSON line whose `lines` is a
+list of strings, such as
+[claude-tgbot](https://github.com/vjt/claude-tgbot)'s
+`python3 usage.py <consumer dir>` (the week against its budget line, today
+against the day's budget). Its lines lead the reply and replace the
+endpoint's overall week; the endpoint still adds the 5-hour window and the
+per-model weeks:
+
+```
+usage: week 56%, line 57% — reset Wed 15:00 · today 3% of 13% · 5h session 23% (reset Sun 18:50) · week Fable 21% (reset Wed 15:00)
+```
+
+If the command fails, the reply says `budget unavailable (<reason>)` and
+keeps the endpoint's week.
 
 ### bot.say — writing to the FIFO without a quoting footgun
 

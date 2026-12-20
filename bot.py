@@ -591,6 +591,14 @@ USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 USAGE_CREDS = _cfg("BOT_USAGE_CREDS", os.path.expanduser("~/.claude/.credentials.json"))
 USAGE_LABELS = {"session": "5h session", "weekly_all": "week"}
 USAGE_DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+# BOT_USAGE_BUDGET: a command (split like a shell would, never run through
+# one) that prints the budget verdict as one JSON line {lines: [str, ...]},
+# e.g. claude-tgbot's `python3 usage.py <consumer dir>`: the week against its
+# budget line, today against the day's budget. Its lines lead the reply and
+# replace the endpoint's overall week; the endpoint adds the 5h window and the
+# per-model weeks.
+USAGE_BUDGET = _cfg("BOT_USAGE_BUDGET", "")
+USAGE_BUDGET_TIMEOUT = 15
 
 
 def _usage_reset(iso):
@@ -601,7 +609,34 @@ def _usage_reset(iso):
         return "?"
 
 
+def _budget_lines():
+    """BOT_USAGE_BUDGET's lines, or None and the reason it gave none."""
+    import json
+    import shlex
+    import subprocess
+    try:
+        out = subprocess.run(shlex.split(USAGE_BUDGET), capture_output=True, text=True,
+                             timeout=USAGE_BUDGET_TIMEOUT, check=True).stdout
+        lines = json.loads(out)["lines"]
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as e:
+        return None, f"budget unavailable ({type(e).__name__})"
+    if not (isinstance(lines, list) and lines and all(isinstance(x, str) for x in lines)):
+        return None, "budget unavailable (no lines)"
+    return lines, None
+
+
 def usage_line():
+    parts, week = [], True
+    if USAGE_BUDGET:
+        lines, err = _budget_lines()
+        parts += lines or [err]
+        week = lines is None
+    return "usage: " + " · ".join(parts + _endpoint_parts(week))
+
+
+def _endpoint_parts(week):
+    """The endpoint's limits as reply parts (the overall week only when
+    `week`), or the one part saying why there are none."""
     import json
     import urllib.error
     import urllib.request
@@ -609,7 +644,7 @@ def usage_line():
         with open(USAGE_CREDS) as f:
             tok = json.load(f)["claudeAiOauth"]["accessToken"]
     except (OSError, ValueError, KeyError) as e:
-        return f"usage: credentials unreadable ({type(e).__name__})"
+        return [f"credentials unreadable ({type(e).__name__})"]
     req = urllib.request.Request(USAGE_URL, headers={
         "Authorization": f"Bearer {tok}",
         "anthropic-beta": "oauth-2025-04-20",
@@ -618,10 +653,10 @@ def usage_line():
         with urllib.request.urlopen(req, timeout=10) as r:
             data = json.load(r)
     except urllib.error.HTTPError as e:
-        return f"usage: HTTP {e.code}"
+        return [f"HTTP {e.code}"]
     except (OSError, ValueError) as e:
-        return f"usage: error ({type(e).__name__})"
-    parts = []
+        return [f"error ({type(e).__name__})"]
+    parts, read = [], False
     for lim in data.get("limits") or []:
         if not isinstance(lim, dict):
             continue
@@ -634,10 +669,11 @@ def usage_line():
             label = f"week {model}"
         else:
             label = USAGE_LABELS.get(kind, kind)
+        read = True
+        if kind == "weekly_all" and not week:
+            continue
         parts.append(f"{label} {pct}% (reset {_usage_reset(lim.get('resets_at'))})")
-    if not parts:
-        return "usage: no readable limits in the reply"
-    return "usage: " + " · ".join(parts)
+    return parts if read else ["no readable limits in the reply"]
 
 
 def usage_reply(target):

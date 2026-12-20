@@ -48,7 +48,7 @@ class TimeZoneTest(unittest.TestCase):
                 self.assertIn("BOT_TZ", str(cm.exception.code))
 
 
-class UsageLineTest(unittest.TestCase):
+class _UsageBase(unittest.TestCase):
     def setUp(self):
         self._saved = (bot.USAGE_CREDS, bot._TZ)
         bot._TZ = bot.ZoneInfo("UTC")
@@ -65,6 +65,8 @@ class UsageLineTest(unittest.TestCase):
         with mock.patch("urllib.request.urlopen", return_value=body):
             return bot.usage_line()
 
+
+class UsageLineTest(_UsageBase):
     def test_limits_are_labelled_in_english(self):
         line = self.reply({"limits": [
             {"kind": "session", "percent": 12, "resets_at": "2026-11-30T18:00:00+00:00"},
@@ -81,6 +83,59 @@ class UsageLineTest(unittest.TestCase):
 
     def test_a_reply_without_limits_says_so(self):
         self.assertEqual(self.reply({}), "usage: no readable limits in the reply")
+
+
+LIMITS = {"limits": [
+    {"kind": "session", "percent": 12, "resets_at": "2026-11-30T18:00:00+00:00"},
+    {"kind": "weekly_all", "percent": 40, "resets_at": "2026-12-03T09:00:00+00:00"},
+    {"kind": "weekly_scoped", "percent": 7, "resets_at": "2026-12-03T09:00:00+00:00",
+     "scope": {"model": {"display_name": "Opus"}}}]}
+
+
+class UsageBudgetTest(_UsageBase):
+    """BOT_USAGE_BUDGET: a command printing the budget verdict as one JSON line
+    {lines: [...]} (claude-tgbot's `usage.py <consumer dir>`). Its lines lead;
+    the endpoint adds what they lack: the 5h window and the per-model weeks."""
+
+    def setUp(self):
+        super().setUp()
+        self._saved_budget = bot.USAGE_BUDGET
+        self.dir = tempfile.mkdtemp()
+
+    def tearDown(self):
+        bot.USAGE_BUDGET = self._saved_budget
+        super().tearDown()
+
+    def budget(self, body):
+        path = os.path.join(self.dir, "budget.py")
+        with open(path, "w") as f:
+            f.write(body)
+        bot.USAGE_BUDGET = f"{sys.executable} {path}"
+
+    def test_the_budget_lines_lead_and_replace_the_endpoints_week(self):
+        self.budget("import json; print(json.dumps({'level': 0, 'lines': "
+                    "['week 56%, line 57%', 'today 3% of 13%']}))")
+        self.assertEqual(self.reply(LIMITS), "usage: week 56%, line 57% · today 3% of 13% · "
+                         "5h session 12% (reset Mon 18:00) · week Opus 7% (reset Thu 09:00)")
+
+    def test_a_failing_budget_command_says_so_and_the_endpoint_keeps_its_week(self):
+        self.budget("import sys; sys.exit(1)")
+        self.assertEqual(self.reply(LIMITS), "usage: budget unavailable (CalledProcessError) · "
+                         "5h session 12% (reset Mon 18:00) · week 40% (reset Thu 09:00) · "
+                         "week Opus 7% (reset Thu 09:00)")
+
+    def test_a_budget_reply_without_lines_says_so(self):
+        for body in ("print('{}')", "print('[]')", "print('not json')",
+                     "import json; print(json.dumps({'lines': [1]}))"):
+            with self.subTest(body=body):
+                self.budget(body)
+                self.assertTrue(self.reply(LIMITS).startswith("usage: budget unavailable ("))
+
+    def test_the_budget_stands_when_the_endpoint_fails(self):
+        self.budget("import json; print(json.dumps({'lines': ['week 56%, line 57%']}))")
+        bot.USAGE_CREDS = os.path.join(TMP, "no-such-file.json")
+        self.assertEqual(bot.usage_line(), "usage: week 56%, line 57% · "
+                         "credentials unreadable (FileNotFoundError)")
 
 
 if __name__ == "__main__":
