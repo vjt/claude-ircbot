@@ -230,7 +230,11 @@ printf 'SAY #mychannel hello everyone\n' > bot.send
 ```
 
 Supported commands: `SAY`, `ACT`, `NOTICE`, `JOIN`, `PART`, `WHOIS`,
-`QUIT`, `RAW`, `DCC`, and `ESAY` / `EACT` when encrypted queries are on.
+`QUIT`, `RAW`, `FIRST`, `DCC`, and `ESAY` / `EACT` when encrypted queries are on.
+
+`FIRST` is `RAW` for a `MODE` or a `KICK` that must not wait: it goes ahead
+of every line queued without it (see Pacing), so a channel guard's deop of an
+intruder does not sit behind the re-ops a netjoin queued.
 
 ### Pacing
 

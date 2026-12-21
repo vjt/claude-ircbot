@@ -87,6 +87,27 @@ class OutboxTest(unittest.TestCase):
         self.assertEqual(box.due(2.9), [])
         self.assertEqual([line for line, _ in box.due(3.0)], ["X 1"])
 
+    def test_a_first_line_goes_ahead_of_what_is_queued(self):
+        # A netjoin queued its re-ops; the deop of an intruder comes later
+        # and still leaves next, in order with the other first lines.
+        box = flood.Outbox(None, lambda line: 4, flood.Bank())
+        for nick in ("anna", "bruno", "cat"):
+            box.put(f"MODE #c +o {nick}")
+        self.assertEqual([line for line, _ in box.due(0.0)],
+                         ["MODE #c +o anna", "MODE #c +o bruno"])
+        box.put("MODE #c -o intruder", "guard", first=True)
+        box.put("KICK #c intruder :out", "guard", first=True)
+        self.assertEqual(box.due(2.0), [("MODE #c -o intruder", "guard")])
+        self.assertEqual(box.due(6.0), [("KICK #c intruder :out", "guard")])
+        self.assertEqual(box.due(10.0), [("MODE #c +o cat", None)])
+        self.assertIsNone(box.next_at(10.0))
+
+    def test_closing_hands_back_first_lines_first(self):
+        box = flood.Outbox(None, lambda line: 10, flood.Bank())
+        box.put("A")
+        box.put("B", first=True)
+        self.assertEqual(box.close(), [("B", None), ("A", None)])
+
     def test_closing_hands_back_what_never_left(self):
         box = flood.Outbox(None, lambda line: 10, flood.Bank())
         box.put("A", "tag")
@@ -334,6 +355,16 @@ class LinkTest(unittest.TestCase):
         self.assertNotIn("hunter2", self.out.getvalue())
         bot.send_raw("JOIN #channel")                       # after: nowhere to queue it
         self.assertEqual(self.events("UNSENT")[-1], "UNSENT JOIN TO=#channel WHY=no-link")
+
+    def test_fifo_first_jumps_the_queue_for_mode_and_kick_only(self):
+        bot.outbox = flood.Outbox(None, lambda line: 10, flood.Bank())
+        bot.process_cmd("RAW:guard MODE #c +o anna")
+        bot.process_cmd("FIRST:guard MODE #c -o intruder")
+        bot.process_cmd("FIRST:guard PRIVMSG #c :jumping the queue")
+        self.assertEqual(self.events("CMD_ERROR"),
+                         ["CMD_ERROR FIRST takes MODE or KICK only 'PRIVMSG #c :jumping the queue'"])
+        self.assertEqual(bot.outbox.close(), [("MODE #c -o intruder", "guard"),
+                                              ("MODE #c +o anna", "guard")])
 
     def test_nothing_is_written_once_the_link_is_down(self):
         written = []

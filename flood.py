@@ -129,7 +129,11 @@ class Outbox:
     runs does the writing, outside the lock. `limit` below the ceiling leaves
     the rest of the bank to another sender (the E2E pacer's urgent lines).
     A write that raises goes to `failed(line, origin, exc)` and the lines
-    behind it still go: the thread never dies of one."""
+    behind it still go: the thread never dies of one.
+
+    A line put with `first` goes ahead of every line put without it, in
+    order among its own kind: a guard's deop of an intruder must not wait
+    behind the re-ops a netjoin queued (vjt, 2026-12-21)."""
 
     def __init__(self, write, price, bank, limit=None, clock=time.monotonic, failed=None):
         self._write = write
@@ -139,16 +143,17 @@ class Outbox:
         self.limit = limit
         self._clock = clock
         self._queue = deque()
+        self._first = deque()
         self._cv = threading.Condition()
         self._closed = False
         self._writing = False
 
-    def put(self, line, origin=None):
+    def put(self, line, origin=None, first=False):
         """Queue a line; False once closed, and nothing is queued."""
         with self._cv:
             if self._closed:
                 return False
-            self._queue.append((line, origin))
+            (self._first if first else self._queue).append((line, origin))
             self._cv.notify_all()
             return True
 
@@ -157,24 +162,30 @@ class Outbox:
         bank has no room for stops the ones behind it."""
         out = []
         with self._cv:
-            while self._queue and not self._closed:
-                if not self._bank.try_add(self._price(self._queue[0][0]), now, self.limit):
+            while (head := self._head()) and not self._closed:
+                if not self._bank.try_add(self._price(head[0][0]), now, self.limit):
                     break
-                out.append(self._queue.popleft())
+                out.append(head.popleft())
         return out
+
+    def _head(self):
+        """The queue whose first line goes next, None when both are empty."""
+        return self._first or self._queue or None
 
     def next_at(self, now):
         """When the next line can go, None with nothing queued."""
         with self._cv:
-            if not self._queue:
+            head = self._head()
+            if head is None:
                 return None
-            return self._bank.room_at(self._price(self._queue[0][0]), now, self.limit)
+            return self._bank.room_at(self._price(head[0][0]), now, self.limit)
 
     def close(self):
         """Stop for good: the lines still queued are handed back unwritten."""
         with self._cv:
             self._closed = True
-            left = list(self._queue)
+            left = list(self._first) + list(self._queue)
+            self._first.clear()
             self._queue.clear()
             self._cv.notify_all()
         return left
@@ -182,7 +193,7 @@ class Outbox:
     def drain(self):
         """Wait until every line put so far is written, or the outbox closed."""
         with self._cv:
-            while (self._queue or self._writing) and not self._closed:
+            while (self._first or self._queue or self._writing) and not self._closed:
                 self._cv.wait()
 
     def start(self):

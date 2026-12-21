@@ -546,10 +546,11 @@ def line_price(line):
     return flood.MODELS[FLOOD_MODEL](line, registered)
 
 
-def send_raw(s, origin=None):
+def send_raw(s, origin=None, first=False):
     """Queue a line for the server. It goes in order, once the server would
-    parse it as it lands (flood.py); never blocks."""
-    if outbox is None or not outbox.put(s, origin):
+    parse it as it lands (flood.py); never blocks. `first` puts it ahead of
+    the lines queued without it (the FIFO's FIRST)."""
+    if outbox is None or not outbox.put(s, origin, first):
         _unsent(s, origin, "no-link")
 
 
@@ -1534,6 +1535,13 @@ def process_cmd(line):
         send_raw(f"QUIT :{rest or 'bye'}", origin)
     elif verb == "RAW":
         send_raw(rest, origin)
+    elif verb == "FIRST":
+        # A guard's defence: deop, kick, undoing a lockout. It jumps the
+        # queue, so it takes no chat line: MODE and KICK only.
+        if rest.split(" ", 1)[0].upper() not in ("MODE", "KICK"):
+            emit("CMD_ERROR", "FIRST takes MODE or KICK only", repr(rest[:40]))
+            return
+        send_raw(rest, origin, first=True)
     elif verb == "DCC":
         if " " not in rest:
             emit("CMD_ERROR", "DCC needs <nick> <file> [name]", repr(rest))
