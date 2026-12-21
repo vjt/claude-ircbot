@@ -179,6 +179,7 @@ names below are next to `bot.py`.
 | `IRC_TLS_VERIFY` | `1` | `0` skips certificate checks, for networks whose certs do not validate; never where a password crosses the link |
 | `BOT_IDLE` | unset (no idle ticks) | `#chan=MIN-MAX[,#chan=MIN-MAX…]`, seconds, see [Idle tick](#idle-tick) |
 | `BOT_TZ` | unset (host local time) | IANA zone of the `bot.log` and event-stream timestamps, e.g. `Europe/Rome` |
+| `BOT_FLOOD_MODEL` | `bahamut` | the server's flood control, which paces every line the bot writes: `bahamut`, or `ircd2` for IRCnet's ircd 2.11 (its 005 says `PENALTY`), see [Pacing](#pacing) |
 | `BOT_DM_REJECT` | `I only talk in channels, not in private.` | NOTICE sent (once per 6 h per nick) to a stranger who DMs the bot; empty = none |
 | `BOT_USAGE_CMDS` | `0` | `1` = answer `!bolletta` / `!token` / `!usage`, see [Usage command](#usage-command-optional) |
 | `BOT_USAGE_CREDS` | `~/.claude/.credentials.json` | where that command reads Claude Code's OAuth token |
@@ -230,6 +231,28 @@ printf 'SAY #mychannel hello everyone\n' > bot.send
 
 Supported commands: `SAY`, `ACT`, `NOTICE`, `JOIN`, `PART`, `WHOIS`,
 `QUIT`, `RAW`, `DCC`, and `ESAY` / `EACT` when encrypted queries are on.
+
+### Pacing
+
+Every line the bot writes, from the FIFO, its sidecars or the bot itself,
+leaves one queue, in order, once the server would parse it as it lands
+(`flood.py`). A server charges each line a price in seconds on a clock it
+keeps per client, parses the client's lines only while that clock is less
+than 10 s ahead, and disconnects it for `Excess Flood` when too many
+unparsed bytes pile up; the queue keeps the clock under that, so a burst
+(a sidecar opping a whole netjoin, a long reply) waits in the bot instead.
+The price is the server's: `bahamut` charges `2 + bytes/120` a line;
+`ircd2`, IRCnet's ircd 2.11, `1 + bytes/100` plus what the command costs
+(a `MODE +o` 3 more, a `PRIVMSG` 1 a target), so the same burst takes
+longer there. The bot warns with `FLOOD_MODEL_MISMATCH` when the server
+advertises `PENALTY` (ircd 2.11 does) and `BOT_FLOOD_MODEL` is not `ircd2`.
+With encrypted queries on, the bot's lines leave the challenges the reserve
+the E2E pacer keeps for them, and both spend the same clock.
+
+A line still queued when the connection ends is reported as `UNSENT <verb>
+TO=<target> WHY=…`, never its text; a line the server refuses as
+`IRC_ERROR 401|404|451` (no such nick, cannot send to channel, not
+registered yet).
 
 ### Usage command (optional)
 
@@ -500,10 +523,11 @@ sent: 32 messages already wait for that nick (counting the ones refused behind
 them), or the 480 s of queued encrypted text all nicks share is full.
 `REASON=send-failed` is a message the socket failed halfway through, the rest
 of it dropped. Outbound E2E lines never push the connection
-past bahamut's flood bank (every line the bot writes counts in it, so E2E
-backs off while the bot talks) and never exceed 3 per 6 s per target, the
-receiver's CTCP flood limit. A long encrypted message is therefore slow: about
-one full line every 5 s, and under load at least one every 46 s, so a message
+past the server's flood bank (see [Pacing](#pacing): every line the bot
+writes counts in it, so E2E backs off while the bot talks) and never exceed
+3 per 6 s per target, the receiver's CTCP flood limit. A long encrypted
+message is therefore slow: about one full line every 5 s (6 s on ircd 2.11),
+and under load at least one every 46 s, so a message
 under way always reaches its reader (who waits 60 s for the next fragment).
 Challenges go ahead of queued encrypted text, four a minute for the whole bot.
 A first contact's key answer (`KEYS`) waits behind the challenges for 8 s,

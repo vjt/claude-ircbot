@@ -30,6 +30,11 @@ Minimal IRC bot bridging a claude-code conversation <-> an IRC network.
 
   The tag rides ON the line and never on a separate marker line: bot.py is
   threaded, and two concurrent sends could pair a marker with the wrong line.
+
+  Every line, whoever asks for it, leaves one queue at the pace the server
+  parses it (flood.py, BOT_FLOOD_MODEL), so a burst waits here instead of
+  getting the bot disconnected for Excess Flood. A line still queued when the
+  connection dies is reported (UNSENT), never dropped in silence.
 """
 import base64
 import fnmatch
@@ -45,6 +50,7 @@ import time
 from datetime import datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import flood
 from leak_guard import LeakGuard
 
 # All configuration comes from the environment, so one checkout runs any number
@@ -120,9 +126,16 @@ E2E_NETWORK = _cfg("BOT_E2E_NETWORK", "")
 E2E_PINS = _cfg("BOT_E2E_PINS", "")
 E2E_VERBS = ("ESAY", "EACT")
 bridge = None  # e2e_bridge.Bridge when E2E is on
-# bahamut's flood bank for our connection (irc_olm.pacing.FakeLag), when E2E
-# is on: send_raw() charges every line, so E2E backs off while the bot talks.
-fakelag = None
+olm_pacing = None  # irc_olm.pacing when E2E is on
+
+# The server's flood control (flood.py): `bahamut` (the default) or `ircd2`
+# (ircd 2.11, IRCnet's), checked by check_config(). Every line the bot writes
+# waits in one queue (outbox) until the server would parse it as it lands, on
+# one bank that the E2E pacer spends too.
+FLOOD_MODEL = _cfg("BOT_FLOOD_MODEL", "bahamut")
+bank = flood.Bank()
+outbox = None  # flood.Outbox, made by main() once connected
+link_up = True  # False from the server's ERROR or the socket's end: nothing more is written
 
 # Time zone of the wall-clock timestamps in bot.log and on the event stream.
 # BOT_TZ names an IANA zone (e.g. Europe/Rome), DST-aware whatever the host's
@@ -528,20 +541,55 @@ def log(direction, line, origin=None):
         pass
 
 
+def line_price(line):
+    """What `line` costs on the server's clock (flood.py)."""
+    return flood.MODELS[FLOOD_MODEL](line, registered)
+
+
 def send_raw(s, origin=None):
-    if fakelag is not None:
-        fakelag.charge(s, time.monotonic())
-    _write(s, origin)
+    """Queue a line for the server. It goes in order, once the server would
+    parse it as it lands (flood.py); never blocks."""
+    if outbox is None or not outbox.put(s, origin):
+        _unsent(s, origin, "no-link")
+
+
+def _unsent(line, origin, why):
+    """A line that never reached the socket, reported instead of dropped: its
+    verb and target, never its text."""
+    verb, target = (_mask_secrets(line).split(" ", 2) + [""])[:2]
+    log("!", f"UNSENT {verb} {target} {why}", origin)
+    emit("UNSENT", verb, f"TO={target}", f"WHY={why}")
+
+
+def connection_lost(why):
+    """The server is gone (its ERROR, or the socket's end): nothing more is
+    written, and every line still queued is reported UNSENT."""
+    global link_up
+    link_up = False
+    for line, origin in outbox.close() if outbox else []:
+        _unsent(line, origin, why)
 
 
 def _paced_write(target, body):
-    """The E2E pacer's writer: its lines are charged to the bank already. A
-    failed write raises, so the pacer drops the rest of that message and
-    reports it lost (e2e_bridge.on_lost)."""
-    _write(f"PRIVMSG {target} :{body}", None, raising=True)
+    """The E2E pacer's writer. The pacer charged the line at bahamut's price
+    (irc_olm.pacing.line_cost); a server that charges more (ircd 2.11, up to
+    a second a PRIVMSG) gets the rest charged here. A failed write raises, so
+    the pacer drops the rest of that message and reports it lost
+    (e2e_bridge.on_lost)."""
+    line = f"PRIVMSG {target} :{body}"
+    extra = line_price(line) - olm_pacing.line_cost(target, body)
+    if extra > 0:
+        bank.add(extra, time.monotonic())
+    _write(line, None, raising=True)
 
 
 def _write(s, origin, raising=False):
+    if not link_up:
+        # Past the server's ERROR the socket can still take a write, and lose it.
+        _unsent(s, origin, "link-down")
+        if raising:
+            raise ConnectionError("link down")
+        return
     log(">", s, origin)
     with send_lock:
         try:
@@ -939,6 +987,7 @@ def _sasl_abort(why):
     # here to prevent. Leave, and let systemd's backoff try again later.
     emit("SASL_FAIL", why)
     send_raw("QUIT :sasl failed")
+    outbox.drain()  # the QUIT is queued: written before we go
     sys.exit(1)
 
 
@@ -1016,8 +1065,14 @@ def handle_server_line(line):
         # RPL_ISUPPORT: ":srv 005 <me> TOK TOK ... :are supported". The CHAL
         # names the network by its NETWORK token; LINELEN, where a server
         # advertises it, widens the E2E chunk budget.
+        tokens = rest.split(" :", 1)[0].split()[1:]
+        if "PENALTY" in tokens and FLOOD_MODEL != "ircd2":
+            # ircd 2.11 says PENALTY in every 005 (common/support.c): its prices
+            # are dearer than bahamut's, and an Excess Flood follows a burst.
+            emit("FLOOD_MODEL_MISMATCH", f"MODEL={FLOOD_MODEL}",
+                 "the server advertises PENALTY: set BOT_FLOOD_MODEL=ircd2")
         if bridge:
-            bridge.on_isupport(rest.split(" :", 1)[0].split()[1:])
+            bridge.on_isupport(tokens)
         return
     if cmd in ("433", "432", "437"):
         emit("NICK_ERROR", cmd, rest)
@@ -1043,15 +1098,17 @@ def handle_server_line(line):
     if cmd in ("464", "465"):
         emit("AUTH_ERROR", cmd, rest)
         return
-    if cmd == "401":
-        # ERR_NOSUCHNICK: ":server 401 <me> <target> :No such nick/channel"
-        # Surface as event so silent PRIVMSG/NOTICE failures become visible
-        # (otherwise they only land in bot.log and the sender never retries).
+    if cmd in ("401", "404", "451"):
+        # ERR_NOSUCHNICK ":server 401 <me> <target> :No such nick/channel",
+        # ERR_CANNOTSENDTOCHAN 404 (not joined yet, banned, +m), ERR_NOTREGISTERED
+        # 451 (a FIFO line ahead of registration). Surface as event so silent
+        # PRIVMSG/NOTICE failures become visible (otherwise they only land in
+        # bot.log and the sender never retries).
         parts = rest.split(" :", 1)
         head = parts[0].split()
         tgt = head[1] if len(head) > 1 else ""
-        reason = parts[1] if len(parts) > 1 else "No such nick/channel"
-        emit("IRC_ERROR", "401", tgt, reason)
+        reason = parts[1] if len(parts) > 1 else ""
+        emit("IRC_ERROR", cmd, tgt, reason)
         return
     if cmd == "307":
         # RPL_WHOISREGNICK: ":server 307 <me> <target> :has identified for this nick"
@@ -1273,6 +1330,7 @@ def handle_server_line(line):
         return
     if cmd == "ERROR":
         emit("SERVER_ERROR", rest)
+        connection_lost("server-error")
         return
 
 
@@ -1492,7 +1550,7 @@ def process_cmd(line):
 def _start_e2e():
     """Build the E2E bridge when BOT_E2E_KEY is set. Without it the bot stays
     stdlib-only and unchanged: irc-olm is imported here and nowhere else."""
-    global bridge, fakelag
+    global bridge, olm_pacing
     if not E2E_KEY:
         return
     if not E2E_NETWORK or not E2E_PINS:
@@ -1502,7 +1560,7 @@ def _start_e2e():
     import e2e_bridge
     from irc_olm import store
     from irc_olm.engine import Engine
-    from irc_olm.pacing import FakeLag, PacedSender, Pacer
+    from irc_olm import pacing
 
     state = E2E_STATE
     if not state:
@@ -1513,14 +1571,16 @@ def _start_e2e():
     pins = e2e_bridge.PinsFile(E2E_PINS, emit)
     engine = Engine(state, store.load_key(E2E_KEY), network=E2E_NETWORK,
                     nick=NICK, ident=IDENT, pins=pins.load())
-    # Never past bahamut's flood bank for the connection, and 3 lines per 6 s
-    # per target for the receiver's CTCP flood limit (irc-olm pacing).
-    fakelag = FakeLag()
+    # Never past the connection's flood bank, the one the outbox spends too,
+    # and 3 lines per 6 s per target for the receiver's CTCP flood limit
+    # (irc-olm pacing).
+    olm_pacing = pacing
     # What the pacer loses after queueing (a challenge too late to answer, a
     # failed write) goes to the bridge, built right below: nothing is queued
     # before it exists.
-    pacer = PacedSender(_paced_write, Pacer(fakelag=fakelag),
-                        on_lost=lambda nick, msgid, reason: bridge.on_lost(nick, msgid, reason))
+    pacer = pacing.PacedSender(
+        _paced_write, pacing.Pacer(fakelag=bank),
+        on_lost=lambda nick, msgid, reason: bridge.on_lost(nick, msgid, reason))
     bridge = e2e_bridge.Bridge(
         engine, own_nick=NICK, pins=pins, submit=pacer.submit_all, room=pacer.room, emit=emit,
         log=log, trust_check=trust_check, is_listed=is_trust_listed,
@@ -1551,6 +1611,9 @@ def check_config():
             _TZ = ZoneInfo(TZ_NAME)
         except (ZoneInfoNotFoundError, ValueError):
             sys.exit(f"bot.py: BOT_TZ={TZ_NAME!r} is not a known time zone (e.g. Europe/Rome)")
+    if FLOOD_MODEL not in flood.MODELS:
+        sys.exit(f"bot.py: BOT_FLOOD_MODEL={FLOOD_MODEL!r} is not one of "
+                 f"{', '.join(flood.MODELS)} (see README, Configuration)")
     try:
         ranges = parse_idle(IDLE_SPEC)
     except ValueError as e:
@@ -1561,7 +1624,7 @@ def check_config():
 
 
 def main():
-    global sock
+    global sock, outbox
     check_config()
     load_trust()
     load_dm_allow()
@@ -1587,11 +1650,21 @@ def main():
     sock = ctx.wrap_socket(raw, server_hostname=HOST)
     sock.settimeout(420)
     emit("TLS_OK", HOST, PORT, "verify" if TLS_VERIFY else "NOVERIFY")
+    # With E2E on, the bot's own lines leave the E2E pacer the reserve it
+    # keeps for challenges, as its own text does (irc_olm.pacing.RESERVE).
+    outbox = flood.Outbox(_write, line_price, bank,
+                          limit=bank.ceiling - olm_pacing.RESERVE if olm_pacing else None,
+                          failed=lambda line, origin, e: _unsent(line, origin, type(e).__name__))
+    outbox.start()
     if SASL:
         # Holds registration open until CAP END (sent on 903 only).
         send_raw("CAP REQ :sasl")
     send_raw(f"NICK {NICK}")
     send_raw(f"USER {IDENT} 0 * :{REAL}")
+    # Written before the first read: a TLS 1.3 server sends its session
+    # tickets right after the handshake, and reading them while another
+    # thread writes on the same SSL object corrupts the stream (bad record MAC).
+    outbox.drain()
 
     threading.Thread(target=writer_loop, daemon=True).start()
     threading.Thread(target=idle_ticker_loop, daemon=True).start()
@@ -1599,6 +1672,7 @@ def main():
     if bridge:
         threading.Thread(target=e2e_ticker_loop, daemon=True).start()
     reader_loop()
+    connection_lost("disconnected")
 
 
 if __name__ == "__main__":

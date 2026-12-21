@@ -22,6 +22,7 @@ os.environ.pop("BOT_E2E_KEY", None)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import bot  # noqa: E402
+import flood  # noqa: E402
 from leak_guard import LeakGuard  # noqa: E402
 
 HOST = "alice.example.org"
@@ -343,13 +344,14 @@ class StartE2ETest(unittest.TestCase):
         with open(self.pins, "w") as f:
             f.write(f"alice {self.peer_master}\n")
         self._saved = (bot.E2E_KEY, bot.E2E_NETWORK, bot.E2E_PINS, bot.E2E_STATE, bot.bridge,
-                       bot.fakelag)
+                       bot.olm_pacing, bot.bank)
+        bot.bank = flood.Bank()                         # the pacer gets this one
         bot.E2E_KEY, bot.E2E_NETWORK, bot.E2E_PINS = self.key, "examplenet", self.pins
         bot.E2E_STATE = os.path.join(self.dir, "state.json")
 
     def tearDown(self):
         (bot.E2E_KEY, bot.E2E_NETWORK, bot.E2E_PINS, bot.E2E_STATE, bot.bridge,
-         bot.fakelag) = self._saved
+         bot.olm_pacing, bot.bank) = self._saved
 
     def start(self):
         out = io.StringIO()
@@ -370,21 +372,31 @@ class StartE2ETest(unittest.TestCase):
         self.assertIn("NETWORK=examplenet", ready)
         self.assertEqual(bot.bridge.engine.pinned("alice").master, self.peer_master)
 
-    def test_every_line_the_bot_writes_is_charged_once_to_the_flood_bank(self):
+    def test_an_e2e_line_is_charged_once_at_the_servers_price(self):
+        # The pacer charges a line at bahamut's price before handing it to
+        # _paced_write, which adds what the server's model charges on top:
+        # nothing under bahamut, a second for a long PRIVMSG under ircd 2.11.
+        import time
         self.start()
-        written, saved_sock = [], bot.sock
+        body ="\x01E2E MSG AAAAAAAAAAA 1/1 " + "e" * 400 + "\x01"
+        written, saved = [], (bot.sock, bot.FLOOD_MODEL, bot.registered)
         bot.sock = type("Sock", (), {"sendall": lambda _, data: written.append(data)})()
+        bot.registered = True
         try:
-            import time
-            lag = bot.fakelag
-            bot.send_raw("PRIVMSG #chan :" + "y" * 380)          # chat: charged here
-            after_chat = lag.bank(time.monotonic())
-            self.assertGreater(after_chat, 4.0)
-            bot._paced_write("alice", "\x01E2E MSG AAAAAAAAAAA 1/1 eA==\x01")  # charged by the pacer
-            self.assertLessEqual(lag.bank(time.monotonic()), after_chat)
+            for model, extra in (("bahamut", 0), ("ircd2", 1)):
+                with self.subTest(model=model):
+                    bot.FLOOD_MODEL = model
+                    bot.bank = flood.Bank()
+                    bot._paced_write("alice", body)
+                    self.assertAlmostEqual(bot.bank.bank(time.monotonic()), extra, places=1)
             self.assertEqual(len(written), 2)
         finally:
-            bot.sock = saved_sock
+            bot.sock, bot.FLOOD_MODEL, bot.registered = saved
+
+    def test_the_pacer_spends_the_bank_the_bot_lines_spend(self):
+        self.start()
+        pacer = bot.bridge._room.__self__                   # the PacedSender
+        self.assertIs(pacer._pacer.fakelag, bot.bank)
 
     def test_a_text_message_a_failed_write_cuts_short_is_reported_lost(self):
         # The real PacedSender from _start_e2e, writing into a dead socket: it
@@ -416,7 +428,7 @@ class StartE2ETest(unittest.TestCase):
                         or " E2E_SEND_FAILED " not in out.getvalue())
                        and time.monotonic() < deadline):
                     time.sleep(0.05)
-                bot.send_raw("PING :still swallowed here")
+                bot._write("PING :still swallowed here", None)
         finally:
             bot.sock = saved_sock
         self.assertEqual(len(pacer_log.records), 2)        # the pacer heard both failures
@@ -475,7 +487,7 @@ class RealBridgeTest(unittest.TestCase):
         with open(pins, "w") as f:
             f.write(f"alice {self.alice.fingerprint}\n")
         self._saved = (bot.E2E_KEY, bot.E2E_NETWORK, bot.E2E_PINS, bot.E2E_STATE, bot.bridge,
-                       bot.fakelag, bot.send_raw, bot.trust_rules, set(bot.verified),
+                       bot.olm_pacing, bot.send_raw, bot.trust_rules, set(bot.verified),
                        set(bot.whois_pending), dict(bot.dm_held), bot.registered,
                        bot.startup_fired, bot.tmp_nick, bot.ghost_needed, bot.me,
                        bot.dm_allow_rules, bot.usage_reply, set(bot.joined), bot.USAGE_ON)
@@ -503,7 +515,7 @@ class RealBridgeTest(unittest.TestCase):
 
     def tearDown(self):
         self._redirect.__exit__(None, None, None)
-        (bot.E2E_KEY, bot.E2E_NETWORK, bot.E2E_PINS, bot.E2E_STATE, bot.bridge, bot.fakelag,
+        (bot.E2E_KEY, bot.E2E_NETWORK, bot.E2E_PINS, bot.E2E_STATE, bot.bridge, bot.olm_pacing,
          bot.send_raw, bot.trust_rules, verified, pending, held, bot.registered,
          bot.startup_fired, bot.tmp_nick, bot.ghost_needed, bot.me, bot.dm_allow_rules,
          bot.usage_reply, joined, bot.USAGE_ON) = self._saved
