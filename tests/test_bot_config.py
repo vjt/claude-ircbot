@@ -10,7 +10,8 @@ from unittest import mock
 TMP = tempfile.mkdtemp()
 for var, name in (("BOT_LOG", "bot.log"), ("BOT_FIFO", "bot.send"), ("BOT_TRUST", "bot.trust"),
                   ("BOT_ENV", "missing.env"), ("BOT_STARTUP", "bot.startup"),
-                  ("BOT_RESERVED", "bot.reserved"), ("BOT_RESERVED_STORE", "reserved.tsv")):
+                  ("BOT_RESERVED", "bot.reserved"), ("BOT_RESERVED_STORE", "reserved.tsv"),
+                  ("BOT_PUBLIC", "bot.public")):
     os.environ[var] = os.path.join(TMP, name)
 # No defaults for these in bot.py; the same values as the other bot tests,
 # whichever of them imports bot first.

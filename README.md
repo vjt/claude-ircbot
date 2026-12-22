@@ -193,6 +193,7 @@ names below are next to `bot.py`.
 | `BOT_STARTUP` | `bot.startup` | post-auth command replay |
 | `BOT_RESERVED` | `bot.reserved` | reserved channels (see below), shared by all instances |
 | `BOT_RESERVED_STORE` | `reserved_recent.tsv` | recent lines of those channels, shared by all instances |
+| `BOT_PUBLIC` | `bot.public` | links and text the guard on those channels ignores (see below), shared by all instances |
 | `BOT_E2E_KEY` | unset (E2E off) | Olm pickle key, see [encrypted queries](#end-to-end-encrypted-queries-optional) |
 | `BOT_E2E_NETWORK` | unset | network id the Olm state is bound to (required with the key) |
 | `BOT_E2E_PINS` | unset | the operator's pinned keys (required with the key) |
@@ -209,6 +210,7 @@ The local files, all per deployment and gitignored:
 | `bot.dmallow` | who may DM the bot, untrusted | [Trust model](#trust-model) |
 | `bot.startup` | joins and invites replayed after auth | [below](#nickserv-auth--startup-replay) |
 | `bot.reserved` | channels whose words and name never leave them | `bot.reserved.example` |
+| `bot.public` | links and text that are public anyway | `bot.public.example` |
 | `.claude/settings.local.json` | host-specific allow rules | [Permission gate](#permission-gate-claude-code-hook) |
 | `.claude/gate.local.json` | who the permission gate notifies | [Permission gate](#permission-gate-claude-code-hook) |
 | `.claude/watchd.json` | the event-stream watches, one per instance | `examples/watchd.json` |
@@ -219,6 +221,13 @@ The local files, all per deployment and gitignored:
 asks the bot to send elsewhere is dropped (`LEAK_BLOCKED`) when it names one
 of those channels or repeats six words in a row said there in the last 24
 hours. One file for all instances, so the guard holds across networks too.
+
+`bot.public` is what the operator declares public: a link, or a line of an
+announcement, per line. The guard lets those words through even when they were
+also said in a reserved channel; the name of a reserved channel is dropped
+regardless. It is read on every hit, so a new entry needs no restart. The
+agent the bot serves must not add to it on its own: it would be exempting
+itself.
 
 Timestamps in `bot.log` and on the event stream are the host's local wall
 clock, or `BOT_TZ`'s when set.

@@ -14,6 +14,8 @@ target that is not the reserved channel itself:
 
 A hit drops the line. There is no override verb on purpose: an override is
 the thing that gets used at 3am on the one line that should not have gone.
+What the operator declares public beforehand (`bot.public`: links, the lines
+of an announcement) is not a leak, so WORDS ignores it; NAME never does.
 Paraphrase gets through — no word-level filter stops it. That half stays in
 the session's standing orders (its CLAUDE.md).
 
@@ -102,11 +104,29 @@ def load_reserved(path):
     return out
 
 
+def load_public(path):
+    """`bot.public`: one public link or line of text per line, as shingles.
+
+    A link frees that link only, not the words said around it. A comment
+    starts with '# ', so a line that opens with a channel name still counts.
+    """
+    out = set()
+    try:
+        with open(path) as f:
+            for line in f:
+                if not line.startswith("# "):
+                    out |= shingles(line)
+    except FileNotFoundError:
+        pass
+    return out
+
+
 class LeakGuard:
-    def __init__(self, host, reserved_file, store_file, now=time.time):
+    def __init__(self, host, reserved_file, store_file, now=time.time, public_file=None):
         self.host = host.lower()
         self.reserved_file = reserved_file
         self.store_file = store_file
+        self.public_file = public_file
         self.now = now
         self.lock = threading.Lock()
         self.reload()
@@ -186,6 +206,9 @@ class LeakGuard:
         mine = shingles(text)
         if mine:
             hit = mine & self._recent_shingles()
+            # Read on a hit only, and every time: a new entry needs no restart.
+            if hit and self.public_file:
+                hit -= load_public(self.public_file)
             if hit:
                 return f"words:{sorted(hit)[0]!r}"
         return None

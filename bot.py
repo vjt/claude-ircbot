@@ -106,6 +106,7 @@ STARTUP_FILE = _cfg("BOT_STARTUP", os.path.join(HERE, "bot.startup"))
 # Shared by ALL instances on purpose (not per-network): see leak_guard.py.
 RESERVED_FILE = _cfg("BOT_RESERVED", os.path.join(HERE, "bot.reserved"))
 RESERVED_STORE = _cfg("BOT_RESERVED_STORE", os.path.join(HERE, "reserved_recent.tsv"))
+PUBLIC_FILE = _cfg("BOT_PUBLIC", os.path.join(HERE, "bot.public"))
 
 # End-to-end encrypted queries and order challenges (issue #4, e2e_bridge.py).
 # OFF unless BOT_E2E_KEY names a key file (`python -m irc_olm keygen PATH`, kept
@@ -194,7 +195,7 @@ MAX_BODY = 400
 
 sock = None
 send_lock = threading.Lock()
-leak_guard = LeakGuard(HOST, RESERVED_FILE, RESERVED_STORE)
+leak_guard = LeakGuard(HOST, RESERVED_FILE, RESERVED_STORE, public_file=PUBLIC_FILE)
 
 # Idle-tick config: per-channel random cooldown (seconds) after the last
 # HUMAN PRIVMSG. When elapsed, bot emits `IDLE <chan>` exactly once, then

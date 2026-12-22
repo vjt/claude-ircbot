@@ -1,0 +1,9 @@
+# What is public anyway, so the guard on the reserved channels ignores it
+# (leak_guard.py). Copy to `bot.public` (or point BOT_PUBLIC at it). Written by
+# the operator, or by the agent on the operator's explicit order, never on its
+# own.
+#
+# One link or one line of text per line. A link frees that exact link and not
+# the words around it; a text frees its own words, in that order. The name of a
+# reserved channel is never freed. Whole-line comments, starting with `# `.
+https://example.com/

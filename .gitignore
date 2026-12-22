@@ -16,6 +16,7 @@ bot.trust
 bot.trust.*
 bot.dmallow*
 bot.reserved
+bot.public
 reserved_recent.tsv
 reserved_recent.tsv.tmp
 

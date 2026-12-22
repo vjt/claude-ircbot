@@ -18,9 +18,16 @@ class LeakGuardTest(unittest.TestCase):
         self.store = os.path.join(d, "store.tsv")
         with open(self.reserved, "w") as f:
             f.write(f"# comment\n\n{NET1} #secret\n")
+        self.public = os.path.join(d, "bot.public")
         self.t = 1_000_000
-        self.net1 = LeakGuard(NET1, self.reserved, self.store, now=lambda: self.t)
-        self.net2 = LeakGuard(NET2, self.reserved, self.store, now=lambda: self.t)
+        self.net1 = LeakGuard(NET1, self.reserved, self.store, now=lambda: self.t,
+                              public_file=self.public)
+        self.net2 = LeakGuard(NET2, self.reserved, self.store, now=lambda: self.t,
+                              public_file=self.public)
+
+    def declare_public(self, *lines):
+        with open(self.public, "a") as f:
+            f.writelines(line + "\n" for line in lines)
 
     def test_name_blocked_elsewhere(self):
         self.assertEqual(self.net1.check("#a", "come detto su #SeCrEt ieri"),
@@ -86,6 +93,39 @@ class LeakGuardTest(unittest.TestCase):
         self.assertIsNone(self.net1.check("alice", text, dm_ok=True))
         self.assertIsNotNone(self.net1.check("random", text, dm_ok=False))
         self.assertIsNotNone(self.net1.check("#a", text, dm_ok=True))
+
+    def test_public_link_passes(self):
+        self.net1.record("#secret", "è online: https://game.example.com/ provatelo")
+        self.assertIsNotNone(self.net2.check("#a", "ecco https://game.example.com/"))
+        self.declare_public("https://game.example.com/")
+        self.assertIsNone(self.net2.check("#a", "ecco https://game.example.com/"))
+
+    def test_public_link_frees_only_that_link(self):
+        self.net1.record("#secret", "https://game.example.com/ e https://game.example.com/draft")
+        self.declare_public("https://game.example.com/")
+        self.assertIsNotNone(self.net1.check("#a", "https://game.example.com/draft"))
+
+    def test_public_link_does_not_free_the_words_around_it(self):
+        self.net1.record("#secret", "domani sera spegniamo tutto e poi https://game.example.com/")
+        self.declare_public("https://game.example.com/")
+        self.assertIsNotNone(self.net1.check(
+            "#a", "domani sera spegniamo tutto e poi https://game.example.com/"))
+
+    def test_public_text_passes(self):
+        text = "Il gioco è online, grazie a chi ha dato una mano: https://game.example.com/"
+        self.net1.record("#secret", text)
+        self.declare_public(text)
+        self.assertIsNone(self.net2.check("#a", text))
+
+    def test_public_never_frees_a_reserved_name(self):
+        self.declare_public("se ne parla su #secret da ieri sera")
+        self.assertEqual(self.net1.check("#a", "se ne parla su #secret da ieri sera"),
+                         "name:#secret")
+
+    def test_public_comment_frees_nothing(self):
+        self.net1.record("#secret", "la petizione per Sonic la facciamo domani")
+        self.declare_public("# la petizione per Sonic la facciamo domani")
+        self.assertIsNotNone(self.net1.check("#a", "la petizione per Sonic la facciamo domani"))
 
     def test_prune_keeps_window(self):
         self.net1.record("#secret", "vecchio vecchio vecchio vecchio vecchio vecchio")
