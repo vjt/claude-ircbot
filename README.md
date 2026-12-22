@@ -727,7 +727,7 @@ loginctl enable-linger "$USER"   # so it survives logout and starts at boot
 ```
 
 The bot units restart on failure with a growing backoff (`RestartSec=30`,
-`RestartSteps=5`, up to 30 min) so a netsplit or a NickServ storm does not
+`RestartSteps=5`, up to 5 min) so a netsplit or a NickServ storm does not
 turn into a reconnect flood. Note that `systemctl --user stop` is a plain
 SIGTERM: for a clean part rather than a ping timeout, send `QUIT` through
 the FIFO first.
