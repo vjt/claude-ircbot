@@ -43,9 +43,11 @@ import os
 import re
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
+from typing import Callable, NamedTuple
 
 from irc_olm import framing
+from irc_olm.challenge import CHALLENGE_TTL
 from irc_olm.engine import (SENT_MAX, AckOk, AckRejected, ChallengeExpired, Dropped, KeyAlarm,
                             Received, Rekeying, Replayed, SendFailed, SendQueued, Undecryptable)
 from irc_olm.pins import PinsError, load_pins, pins_writable
@@ -53,6 +55,16 @@ from irc_olm.pins import PinsError, load_pins, pins_writable
 # How long a conversation stays "encrypted" for replies after the last
 # encrypted DM, so a SAY to that nick goes out encrypted too.
 REPLY_MODE_TTL = 3600.0
+
+
+class _Order(NamedTuple):
+    """A plaintext order that waits for its challenge."""
+    nick: str
+    prefix: str
+    target: str
+    line: str
+    done: Callable[[bool], None]
+    until: float        # its author's client remembers the line for so long
 
 
 def _one_line(text: str) -> str:
@@ -143,6 +155,10 @@ class Bridge:
         self._lock = threading.RLock()
         self.network_token = ""          # 005 NETWORK=, the CHAL `network` field
         self._held: dict[str, object] = {}  # nonce -> what to call with whether it was confirmed
+        # Folded nick -> its orders not challenged yet, oldest first, and the
+        # msgids of its challenge the pacer has and has not begun to write.
+        self._waiting: dict[str, deque] = {}
+        self._unsent: dict[str, set[str]] = {}
         self._reply_mode: dict[str, float] = {}
         # The text messages handed to the pacer (msgids): the only ones whose
         # loss after queueing is a lost reply. As many as the engine keeps
@@ -236,21 +252,56 @@ class Bridge:
             if (not order or self.engine.pinned(nick) is None
                     or self._channel_of(target) and not self._addressed.search(line)):
                 return "unchallenged"
-            # Pins change only in tick(), under this same lock: the nick is
-            # still pinned here, so challenge() cannot raise NotPinnedError.
-            ch, res = self.engine.challenge(nick, network=self.network_token, channel=target,
-                                            sender_mask=prefix, line=line.encode("utf-8"))
-            self._held[ch.nonce] = done
+            key = self._fold(nick)
+            self._waiting.setdefault(key, deque()).append(
+                _Order(nick, prefix, target, line, done, self._clock() + CHALLENGE_TTL))
+            self._challenge_next(key)
+            self._emit("ORDER_HELD", f"FROM={nick}", f"HOST={prefix.rpartition('@')[2]}",
+                       f"TO={target}", f"LEN={len(line)}")
+            return "held"
+
+    def _challenge_next(self, key: str) -> None:
+        """Challenge the oldest order waiting under `key`, unless the pacer still
+        has one of its challenges to begin. Encrypting moves the Olm session on,
+        and a challenge that then expires in the pacer's queue leaves its
+        receiver a key to skip, of which a session bears so many: a nick's
+        lines, however many, cost it no more than what is really sent."""
+        waiting = self._waiting.get(key)
+        while waiting and waiting[0].until < self._clock():
+            waiting.popleft().done(False)
+        if not waiting:
+            self._waiting.pop(key, None)
+        elif key not in self._unsent:
+            order = waiting.popleft()
+            if self._pinned_key(order.nick) is None or self.engine.pinned(order.nick) is None:
+                order.done(False)       # unpinned while it waited
+                return
+            ch, res = self.engine.challenge(
+                order.nick, network=self.network_token, channel=order.target,
+                sender_mask=order.prefix, line=order.line.encode("utf-8"))
+            self._held[ch.nonce] = order.done
+            if res.urgent:
+                self._unsent[key] = set(res.urgent)
             try:
                 self.dispatch(res)
             except Exception as e:
                 # The CHAL could not be handed over (a dead pacer). The line
                 # still ends once, when its challenge expires (no-ack); raising
                 # would make the caller end it a second time.
-                self._emit("ERROR", "chal-send-fail", f"FROM={nick}", repr(e))
-            self._emit("ORDER_HELD", f"FROM={nick}", f"HOST={prefix.rpartition('@')[2]}",
-                       f"TO={target}", f"LEN={len(line)}")
-            return "held"
+                self._unsent.pop(key, None)
+                self._emit("ERROR", "chal-send-fail", f"FROM={order.nick}", repr(e))
+
+    def _begun(self, msgid: str | None) -> None:
+        """The pacer has begun to write `msgid`, or never will."""
+        for key, msgids in list(self._unsent.items()):
+            msgids.discard(msgid)
+            if not msgids:
+                del self._unsent[key]
+
+    def on_written(self, body: str) -> None:
+        """The pacer's writer wrote a line (on the pacer's thread)."""
+        with self._lock:
+            self._begun(getattr(framing.parse(body), "msgid", None))
 
     def trusted_in_plain(self, nick: str) -> None:
         """bot.py released a plaintext PM as TRUSTED, by layer 1 or confirmed:
@@ -297,11 +348,14 @@ class Bridge:
     # --- time ------------------------------------------------------------------------
 
     def tick(self) -> None:
-        """About once a second: pins reload, challenge expiry, engine upkeep."""
+        """About once a second: pins reload, the orders still to challenge,
+        challenge expiry, engine upkeep."""
         with self._lock:
             pins = self._pins.reload_if_changed()
             if pins is not None:
                 self.engine.set_pins(pins)
+            for key in list(self._waiting):
+                self._challenge_next(key)
             self.dispatch(self.engine.tick())
 
     # --- events ------------------------------------------------------------------------
@@ -319,6 +373,7 @@ class Bridge:
             # Nor is a refused device list: it holds no reply.
             self.engine.discard([msgid for _, msgid in refused])
             for nick, msgid in refused:
+                self._begun(msgid)
                 if msgid not in result.urgent and msgid not in result.reactive:
                     self._emit("E2E_SEND_FAILED", f"TO={nick}", "REASON=pacer-full", "LOST=1")
             # Everything but text is urgent (KEYREQ, KEYS, NACK, CHAL and ACK)
@@ -343,6 +398,7 @@ class Bridge:
         KEYREQ, KEYS or NACK is the protocol's to recover (or the engine
         reports what it cost), a CHAL ends as an unanswered order."""
         with self._lock:
+            self._begun(msgid)
             if msgid is not None:
                 self.engine.discard([msgid])
             if msgid in self._text:

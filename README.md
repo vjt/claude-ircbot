@@ -612,6 +612,9 @@ contacts arrive together. A `NACK` never goes before a challenge. An encrypted
 message, or a key answer, under way that has waited 20 s for its next line
 goes before them too (its reader drops it at 60 s). With nothing else queued,
 every challenge goes as soon as the flood bank allows.
+Orders of one nick are challenged one at a time, each once the challenge before
+it has left: until then nothing is encrypted for it, so a stream of lines wears
+out no session. One that has waited 15 s for its turn ends as unanswered.
 A challenge that could no longer be answered within its 15 s is not sent:
 its order, like any unanswered one, is released as `MSG UNTRUSTED
 WHY=no-ack` (a PM dropped).

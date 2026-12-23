@@ -84,6 +84,7 @@ class Harness:
                 self.bridge.on_e2e_line(sender, host, BOT, body)
             elif self.to_alice:
                 _, body = self.to_alice.pop(0)
+                self.bridge.on_written(body)
                 self.bot_wire.append(body)
                 r = self.alice.receive(BOT, body)
                 self.alice_got += [e for e in r.events if isinstance(e, Received)]
@@ -581,6 +582,79 @@ class BridgeTest(unittest.TestCase):
         for msgid in self.h.reactive:
             self.h.bridge.on_lost("alice", msgid, "send-failed")
         self.assertEqual([e for e in self.h.events if e.startswith("E2E_SEND_FAILED")], [])
+
+    def chals(self):
+        return [e.inner for e in self.h.alice_got if e.inner["t"] == "chal"]
+
+    def ack(self, chal):
+        self.h.pump(self.h.alice.send(BOT, {"t": "ack", "nonce": chal["nonce"]}))
+
+    def test_one_challenge_at_a_time_waits_in_the_pacer(self):
+        self.h.written()
+        for i in range(3):
+            self.assertEqual(self.h.gate(f"{BOT}: order {i}"), "held")
+        def queued():
+            return len({framing.parse(body).msgid for _, body in self.h.to_alice})
+        self.assertEqual(queued(), 1)                   # the others are not even encrypted
+        self.h.bridge.tick()
+        self.assertEqual(queued(), 1)
+        self.h.pump()                                   # it leaves: the next one's turn
+        self.h.bridge.tick()
+        self.assertEqual(queued(), 1)
+        self.h.pump()
+        self.h.clock.t += e2e_bridge.CHALLENGE_TTL
+        for chal in self.chals():
+            self.ack(chal)
+        self.h.clock.t += 1                             # too late to ask about the last one
+        self.h.bridge.tick()
+        self.assertEqual(self.h.msgs(), [
+            f"MSG {verdict} FROM=alice HOST={HOST} TO=#chan BODY={BOT}: order {i}" for i, verdict in
+            enumerate(("TRUSTED CONFIRMED=1", "TRUSTED CONFIRMED=1", "UNTRUSTED WHY=no-ack"))])
+        self.assertEqual(len(self.chals()), 2)
+
+    def test_a_challenge_the_pacer_lost_makes_room_too(self):
+        self.h.written()
+        self.h.gate(f"{BOT}: one")
+        self.h.gate(f"{BOT}: two")
+        _, body = self.h.to_alice.pop()
+        self.h.bridge.on_lost("alice", framing.parse(body).msgid, "late")
+        self.h.bridge.tick()
+        self.h.pump()
+        self.ack(self.chals()[-1])
+        self.assertEqual(self.h.msgs(), [
+            f"MSG TRUSTED CONFIRMED=1 FROM=alice HOST={HOST} TO=#chan BODY={BOT}: two"])
+
+    def test_what_is_never_sent_does_not_wear_the_session(self):
+        # Whoever holds the nick while its user is away writes line after line:
+        # none of the challenges is read, few can even leave. The user's client
+        # can still read the next one.
+        self.h.written()
+        submit, self.h.bridge._submit = self.h.bridge._submit, lambda *args: []
+        for i in range(2500):
+            self.h.gate(f"{BOT}: line {i}", host="evil.example")
+        self.assertLessEqual(len(self.h.bridge._waiting["alice"]), 2500)
+        self.h.clock.t += 40
+        self.h.bridge._begun(next(iter(self.h.bridge._unsent["alice"])))    # dropped: too late
+        self.h.bridge.tick()
+        self.assertEqual((self.h.bridge._waiting, self.h.bridge._unsent), ({}, {}))
+        self.assertEqual(len(self.h.msgs()), 2500)
+        self.h.bridge._submit = submit
+        self.h.gate(f"{BOT}: deploy")
+        self.h.pump()
+        self.ack(self.chals()[-1])
+        self.assertEqual(self.h.msgs()[-1], f"MSG TRUSTED CONFIRMED=1 FROM=alice HOST={HOST} "
+                                            f"TO=#chan BODY={BOT}: deploy")
+
+    def test_a_nick_unpinned_while_its_order_waits(self):
+        self.h.written()
+        self.h.gate(f"{BOT}: one")
+        self.h.gate(f"{BOT}: two")
+        self.h.write_pins(f"bob {self.h.alice.fingerprint}\n")
+        self.h.pump()
+        self.h.bridge.tick()
+        self.h.bridge.tick()
+        self.assertEqual(self.h.msgs(), [
+            f"MSG UNTRUSTED WHY=no-ack FROM=alice HOST={HOST} TO=#chan BODY={BOT}: two"])
 
     def test_held_channel_line_without_ack_is_released_untrusted(self):
         self.h.gate(f"{BOT}: rm -rf")

@@ -448,6 +448,7 @@ class RealBridgeTest(UsageCase):
                 bot.handle_server_line(f":alice!v@{HOST} PRIVMSG {bot.NICK} :{body}")
             elif self.to_alice:
                 _, body = self.to_alice.pop(0)
+                bot.bridge.on_written(body)
                 got = self.alice.receive(bot.NICK, body)
                 self.alice_got += [e.inner for e in got.events if isinstance(e, Received)]
                 pending += got.outbound
