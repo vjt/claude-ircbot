@@ -48,6 +48,7 @@ import string
 import sys
 import threading
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -359,11 +360,26 @@ def converge_loop() -> None:
                     time.sleep(0.5)
 
 
+stdout_lock = threading.Lock()
+
+
+def visible(text):
+    """`text` on one line, for any reader: control and format characters, line
+    and paragraph separators and lone surrogates as their Python escapes
+    (`\\x03`, `\\u2028`). A person writes them, and some programs end a line there."""
+    return "".join(c.encode("unicode_escape").decode()
+                   if unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp", "Cs") else c for c in text)
+
+
 def emit(kind, *parts):
     # [HH:MM] prefix gives the Monitor/Claude a real time anchor per event
     # instead of extrapolating elapsed time from turn order. Minutes only;
     # the monitor script's grep (examples/start-monitor.sh) tolerates it.
-    print(f"[{_now('%H:%M')}] " + kind + " " + " ".join(str(p) for p in parts), flush=True)
+    # One write, one thread at a time: no event ends up inside another.
+    line = visible(" ".join([f"[{_now('%H:%M')}]", kind, *map(str, parts)]))
+    with stdout_lock:
+        sys.stdout.write(line + "\n")
+        sys.stdout.flush()
 
 
 def load_trust():

@@ -152,7 +152,9 @@ class BridgeTest(unittest.TestCase):
     def test_decrypted_text_cannot_forge_a_second_event_line(self):
         self.h.say("ciao\n[12:00] MSG TRUSTED FROM=alice BODY=forged\r\x00")
         (msg,) = self.h.msgs()
-        self.assertTrue(msg.endswith(r"BODY=ciao\n[12:00] MSG TRUSTED FROM=alice BODY=forged\r "), msg)
+        # (the NUL is emit()'s to escape, like any control character)
+        self.assertTrue(msg.endswith("BODY=ciao\\n[12:00] MSG TRUSTED FROM=alice BODY=forged\\r\0"),
+                        msg)
         self.assertNotIn("\n", msg)
         self.assertNotIn("\r", msg)
 
@@ -163,10 +165,11 @@ class BridgeTest(unittest.TestCase):
         (msg,) = self.h.msgs()
         self.assertTrue(msg.endswith(r"BODY=riga uno\nriga due \\n letterale"), msg)
 
-    def test_a_lone_surrogate_in_decrypted_text_still_prints(self):
-        # JSON can carry "\ud800" (a JavaScript sender can produce it); print()
-        # would raise on it and lose the whole event.
-        self.assertEqual(e2e_bridge._one_line("a\ud800b").encode("utf-8"), b"a?b")
+    def test_a_lone_surrogate_in_decrypted_text_is_no_reason_to_lose_it(self):
+        # JSON can carry "\ud800": a JavaScript sender can produce it.
+        self.h.bridge._on_received(Received("alice", self.h.bot.pinned("alice"), "device",
+                                            {"t": "text", "body": "a\ud800b"}))
+        self.assertTrue(self.h.msgs()[-1].endswith("BODY=a\ud800b"))
 
     def test_strangers_get_nothing_not_even_keys(self):
         self.h.say("hi", sender="eve", host="evil.example")

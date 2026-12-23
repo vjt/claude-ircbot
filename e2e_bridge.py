@@ -55,14 +55,11 @@ REPLY_MODE_TTL = 3600.0
 
 
 def _one_line(text: str) -> str:
-    """Decrypted text as one event line. Unlike an IRC line it can carry CR,
-    LF or NUL (which would forge a second event) and lone surrogates (which
-    print() refuses). The line breaks are escaped, not dropped, so a
-    multi-line message keeps its lines: `\\n`, `\\r`, and `\\\\` for a
-    backslash, the escapes ESAY decodes (claude-ircbot#8)."""
-    text = (text.replace("\\", "\\\\").replace("\r", "\\r").replace("\n", "\\n")
-            .replace("\0", " "))
-    return text.encode("utf-8", "replace").decode("utf-8")
+    """Decrypted text as an event's BODY. Unlike an IRC line it can have line
+    breaks of its own: escaped here, so that a multi-line message keeps its
+    lines, with `\\\\` for a backslash, the escapes ESAY decodes
+    (claude-ircbot#8). Whatever else is not text, emit() escapes."""
+    return text.replace("\\", "\\\\").replace("\r", "\\r").replace("\n", "\\n")
 
 
 class PinsFile:
@@ -378,7 +375,7 @@ class Bridge:
             return  # chal / unknown: nothing for the stream
         body = _one_line(body)
         nick, host = e.nick, self._hosts.get(self._fold(e.nick), "")
-        self._log("*", f"E2E MSG from {nick} ({len(body.encode())} bytes)", None)
+        self._log("*", f"E2E MSG from {nick} ({len(body.encode(errors='replace'))} bytes)", None)
         pinned = self._pinned_key(nick)
         if pinned != e.peer.master:
             # A pinned key, but not this nick's: not this nick speaking.
