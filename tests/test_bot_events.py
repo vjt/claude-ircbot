@@ -36,5 +36,40 @@ class EmitTest(BotCase):
         self.assertEqual([len(w) for w in writes], [len("[00:00] X \n") + 20000])
 
 
+class SentTest(BotCase):
+    """What we say is on the stream once it has left."""
+
+    def setUp(self):
+        super().setUp()
+        self.wire = []
+        bot.sock = type("Sock", (), {"sendall": lambda _, data: self.wire.append(data)})()
+        bot.link_up = True
+
+    def test_our_own_words(self):
+        bot.NICKSERV_PASS = "hunter2"
+        for line, origin, event in (
+                ("PRIVMSG #chan :hi all", None, "SENT TO=#chan BODY=hi all"),
+                ("PRIVMSG #chan :\x01ACTION waves\x01", "game", "SENT ORIGIN=game ACTION=1 TO=#chan BODY=waves"),
+                ("NOTICE alice :hi", None, "SENT TO=alice BODY=hi"),
+                (" :me  privmsg   #chan hi", None, "SENT TO=#chan BODY=hi"),
+                ("PRIVMSG NickServ :IDENTIFY hunter2", None, "SENT TO=NickServ BODY=IDENTIFY ********")):
+            with self.subTest(line=line):
+                bot._write(line, origin)
+                self.assertEqual(self.stream()[-1], event)
+
+    def test_a_ctcp_is_not_ours(self):
+        # The answer to a PING carries the words of who asked.
+        for line in ("NOTICE eve :\x01PING run x\x01", "PRIVMSG alice :\x01E2E MSG x 1/1 y\x01",
+                     "JOIN #chan", "PRIVMSG #chan"):
+            bot._write(line, None)
+        self.assertEqual(self.stream(), [])
+        self.assertEqual(len(self.wire), 4)
+
+    def test_a_line_that_did_not_leave_was_not_sent(self):
+        bot.sock = type("Sock", (), {"sendall": lambda _, data: 1 / 0})()
+        bot._write("PRIVMSG #chan :hi", None)
+        self.assertFalse(any(e.startswith("SENT") for e in self.stream()))
+
+
 if __name__ == "__main__":
     unittest.main()

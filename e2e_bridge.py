@@ -33,7 +33,8 @@ Trust is one of two rules, picked by whether the nick has a pinned key:
     pinned to another key.
 
 Log hygiene: decrypted text appears ONLY as the BODY of the MSG event on
-stdout. bot.log gets the ciphertext lines plus `E2E MSG from X (n bytes)`.
+stdout. bot.log gets the ciphertext lines plus `E2E MSG from X (n bytes)`, and
+what we send encrypted is a SENT event with its length alone.
 """
 
 from __future__ import annotations
@@ -289,6 +290,9 @@ class Bridge:
                 self._log(">", line, origin)
             elif any(isinstance(e, SendQueued) for e in res.events):
                 self._log(">", f"{line} queued for keys", origin)
+            else:
+                return
+            self._emit("SENT", "ENCRYPTED=1", f"TO={nick}", f"LEN={len(text)}")
 
     # --- time ------------------------------------------------------------------------
 

@@ -570,6 +570,33 @@ def log(direction, line, origin=None):
         pass
 
 
+def read_line(line):
+    """The command of an outbound line and its parameters, as a server reads
+    them: any spacing, a source in front, the last parameter with a colon or not."""
+    head, colon, last = line.lstrip(" ").partition(" :")
+    words = [w for w in head.split(" ") if w]
+    if words and words[0].startswith(":"):
+        words.pop(0)
+    return words[0].upper() if words else "", words[1:] + ([last] if colon else [])
+
+
+def _show_sent(line, origin):
+    """What we said, as an event: the stream then holds both sides of a
+    conversation, and bot.log, raw and without verdicts, is nobody's to read.
+    Not a CTCP: it is the protocol's, a peer's words may be in it, and it is how
+    ciphertext travels (e2e_bridge says what was sent encrypted)."""
+    cmd, args = read_line(line)
+    if cmd not in ("PRIVMSG", "NOTICE") or len(args) < 2:
+        return
+    text, flags = args[1], [f"ORIGIN={origin}"] if origin else []
+    if text.startswith(ACTION):
+        text = text[len(ACTION):].rstrip("\x01")
+        flags.append("ACTION=1")
+    elif text.startswith("\x01"):
+        return
+    emit("SENT", *flags, f"TO={args[0]}", f"BODY={_mask_secrets(text)}")
+
+
 def line_price(line):
     """What `line` costs on the server's clock (flood.py)."""
     return flood.MODELS[FLOOD_MODEL](line, registered)
@@ -628,6 +655,8 @@ def _write(s, origin, raising=False):
             emit("ERROR", "send-fail", repr(e))
             if raising:
                 raise
+            return
+    _show_sent(s, origin)
 
 
 def split_say(target, text, origin=None):

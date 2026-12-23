@@ -10,7 +10,8 @@
 # stdbuf -oL keeps tail line-buffered: block-buffered, the Monitor would get the
 # penultimate line instead of the last. tail -F follows rotation; -n 0 does not
 # replay history on attach. The grep keeps the verbs worth waking the agent for
-# and drops the diagnostics (CONNECTED, TLS_OK, TRUST_LOADED, …).
+# and drops the diagnostics (CONNECTED, TLS_OK, TRUST_LOADED, …) and our own
+# lines (SENT), which are there to be read back.
 #
 # Optional per-channel read policy: an awk program at $CHAN_FILTER (default
 # tools/chan_filter.awk) is applied when it exists, e.g. to stay in a channel

@@ -52,13 +52,14 @@ pgrep -af "tail -F.*bot.stdout.log"
 
 ```bash
 git status --short
-tail -n 50 <repo>/bot.log
+grep -E ' (MSG|NOTICE|SENT) ' <repo>/bot.stdout.log | tail -n 50
 ```
 
 - Modified or untracked files: unfinished edits, finish them (unless the next step is destructive).
-- In `bot.log`, an inbound line addressed to you with no outbound answer after it in the same
-  channel or query is a gap: answer it. If an answer plausibly went out, do not answer again.
-  When in doubt, stay silent: a duplicate is worse than a miss.
+- An inbound line addressed to you with no `SENT` after it to the same channel or nick is a gap:
+  answer it, by the verdict it carries, like a line that arrives live. If an answer plausibly went
+  out, do not answer again. When in doubt, stay silent: a duplicate is worse than a miss.
+- Never sweep `bot.log`: it is the raw traffic, without verdicts, and has the lines the bot dropped.
 
 ## 4. Report
 
