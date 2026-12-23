@@ -1421,11 +1421,23 @@ def writer_loop():
     make_fifo()
     emit("FIFO_READY", FIFO)
     while True:
-        with open(FIFO, "r") as f:
-            for line in f:
-                line = line.rstrip("\r\n")
-                if line:
-                    run_cmd(line)
+        with open(FIFO, "rb") as f:
+            for raw in f:
+                take_cmd(raw)
+
+
+def take_cmd(raw):
+    """A command as it came out of the FIFO: bytes, and only a newline ends it
+    (README, "Writing to the FIFO"). A CR or a NUL in it would end an IRC line
+    and start another; without its newline it may be half of what was meant.
+    Neither is run, and the event does not quote it."""
+    line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+    if not raw.endswith(b"\n"):
+        emit("CMD_ERROR", "refused", "no newline at its end", f"LEN={len(raw)}")
+    elif "\r" in line or "\0" in line:
+        emit("CMD_ERROR", "refused", "a CR or a NUL in it", f"LEN={len(raw)}")
+    elif line:
+        run_cmd(line)
 
 
 def _e2e_bound(verb, target):
@@ -1651,6 +1663,16 @@ def check_config():
         idle_state.update({c: None for c in ranges})
 
 
+def or_die(loop):
+    """Run a loop the bot cannot do without. A bot that lost one still answers
+    the server's PING and looks well: better to end and be started again."""
+    try:
+        loop()
+    except Exception as e:
+        emit("FATAL", loop.__name__, repr(e))
+        os._exit(1)
+
+
 def main():
     global sock, outbox
     check_config()
@@ -1694,11 +1716,8 @@ def main():
     # thread writes on the same SSL object corrupts the stream (bad record MAC).
     outbox.drain()
 
-    threading.Thread(target=writer_loop, daemon=True).start()
-    threading.Thread(target=idle_ticker_loop, daemon=True).start()
-    threading.Thread(target=converge_loop, daemon=True).start()
-    if bridge:
-        threading.Thread(target=e2e_ticker_loop, daemon=True).start()
+    for loop in (writer_loop, idle_ticker_loop, converge_loop, *([e2e_ticker_loop] if bridge else [])):
+        threading.Thread(target=or_die, args=(loop,), daemon=True).start()
     reader_loop()
     connection_lost("disconnected")
 

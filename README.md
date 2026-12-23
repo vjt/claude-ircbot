@@ -246,6 +246,21 @@ Supported commands: `SAY`, `ACT`, `NOTICE`, `JOIN`, `PART`, `WHOIS`,
 of every line queued without it (see Pacing), so a channel guard's deop of an
 intruder does not sit behind the re-ops a netjoin queued.
 
+#### Writing to the FIFO
+
+[`bot.say`](#botsay--writing-to-the-fifo-without-a-quoting-footgun) does what
+follows; a writer of your own (a sidecar) must too. A FIFO is one stream of
+bytes for all who write in it, with nothing between one and the next, so:
+
+- A command is one line, and only a newline ends it. The bot refuses one with a
+  carriage return or a NUL inside (`CMD_ERROR refused …`, without its text):
+  take them out of any text that is not yours, a page's title for example.
+- Write a whole command, its newline included, in one `write()` of at most
+  `PIPE_BUF` bytes (4096 on Linux, 512 on FreeBSD): the kernel keeps such a
+  write whole, a longer one can be mixed with another writer's. A shell's
+  `printf` does it for a line of text you know.
+- A last command without a newline is refused: half of it may be missing.
+
 ### Pacing
 
 Every line the bot writes, from the FIFO, its sidecars or the bot itself,
@@ -320,7 +335,9 @@ waves
 EOF
 ```
 
-Each non-empty stdin line becomes one message, so a heredoc sends several.
+Each non-empty stdin line becomes one message, so a heredoc sends several. One
+with a carriage return inside, or too long for a single write to the FIFO, is
+refused, with an exit status, before anything is sent.
 `-f <path>` points it at a different FIFO — that is how the second
 instance is addressed.
 

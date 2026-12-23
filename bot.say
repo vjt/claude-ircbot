@@ -18,27 +18,39 @@
 # Each non-empty STDIN line is emitted as one `<VERB> <target> <line>` to the
 # FIFO, so a multi-line heredoc becomes multiple messages (mind the reply
 # policy — the tool does not rate-limit you).
+#
+# A FIFO is shared by every writer and keeps no boundary between them. So each
+# command goes in one write that the kernel keeps whole (PIPE_BUF bytes at most,
+# a longer one is refused) with a newline on both sides: whatever another writer
+# left unfinished ends there. A CR in the text is refused too: it would end the
+# IRC line. Nothing is sent unless everything can be.
 set -euo pipefail
+LC_ALL=C    # lengths in bytes
 
 FIFO="$(dirname "$(readlink -f "$0")")/bot.send"
 verb=SAY
+die() { echo "bot.say: $1" >&2; exit "${2:-1}"; }
 while [[ "${1:-}" == -* ]]; do
   case "$1" in
     -v) verb="$2"; shift 2 ;;
-    -f) FIFO="$2"; shift 2 ;;   # override FIFO path (testing)
+    -f) FIFO="$2"; shift 2 ;;   # another instance's FIFO
     --) shift; break ;;
-    *)  echo "bot.say: unknown flag $1" >&2; exit 2 ;;
+    *)  die "unknown flag $1" 2 ;;
   esac
 done
 target="${1:?bot.say: missing target (e.g. #chan or a nick)}"
+[[ -p "$FIFO" ]] || die "no FIFO at $FIFO"
+max=$(getconf PIPE_BUF "$FIFO")
 
-sent=0
-{
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    [[ -z "$line" ]] && continue
-    printf '%s %s %s\n' "$verb" "$target" "$line"
-    sent=$((sent + 1))
-  done
-} > "$FIFO"
-
-[[ $sent -gt 0 ]] || { echo "bot.say: empty stdin, nothing sent" >&2; exit 1; }
+cmds=()
+while IFS= read -r line || [[ -n "$line" ]]; do
+  line="${line%$'\r'}"
+  [[ -z "$line" ]] && continue
+  cmd=$'\n'"$verb $target $line"
+  [[ "$line" != *$'\r'* ]] || die "a CR in the text, nothing sent"
+  (( ${#cmd} < max )) || die "a line of ${#line} bytes, too long for one write: nothing sent, split it"
+  cmds+=("$cmd")
+done
+(( ${#cmds[@]} )) || die "empty stdin, nothing sent"
+# cat, not printf: bash's own makes a write for every newline.
+for cmd in "${cmds[@]}"; do cat <<< "$cmd"; done > "$FIFO"
