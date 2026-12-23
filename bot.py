@@ -47,6 +47,7 @@ import stat
 import sys
 import threading
 import time
+from dataclasses import dataclass, field
 from datetime import datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -182,13 +183,24 @@ GHOST_RECLAIM_MAX = 5
 tmp_nick = None         # the throwaway nick we fell back to
 me = NICK               # the nick the server knows us by: 001's <me>, then our own NICK echoes
 
-# Trust state: nick must be in trust_rules, host must match the nick's glob,
-# AND we must have received RPL_WHOISREGNICK (307) confirming the nick is
-# registered+identified to services. Cache reset on PART/QUIT/NICK.
-trust_rules = []  # list of (nick_lower, host_glob)
-dm_allow_rules = []  # list of (nick_lower, host_glob): DMs pass, never trusted
-verified = set()  # lowercase nicks confirmed via 307
-whois_pending = set()  # lowercase nicks we WHOIS'd, awaiting 307/318
+# Trust state (README, "Trust model"). Anyone may hold a nick, so trust goes to
+# the person behind it: the user@host that one WHOIS showed identified to
+# services, and that every line of theirs must carry. It lasts while we share a
+# channel, where we would see them leave; otherwise each line asks again.
+trust_rules = []  # list of (nick, host_glob, account)
+dm_allow_rules = []  # list of (nick, host_glob): DMs pass, never trusted
+trusted: dict[str, str] = {}  # folded nick -> user@host of the person who holds it
+whois: dict[str, "Whois"] = {}  # folded nick -> the answer being read, 311 to 318
+held: dict[str, list] = {}  # folded nick -> what waits for that answer, oldest first
+HELD_MAX = 5  # per nick, newest wins: a flood can't grow the queue
+
+
+@dataclass
+class Whois:
+    person: str                                  # user@host
+    accounts: set = field(default_factory=set)   # what they are identified as
+    shared: bool = False                         # in a channel we are in
+
 
 # IRC line limit is 512 incl CRLF. Body safe ~400.
 MAX_BODY = 400
@@ -286,6 +298,13 @@ def _startup_lines():
     return [line for line in lines if line and not line.startswith("#")]
 
 
+def _left(chan: str) -> None:
+    """We are out of `chan`: whoever we knew there can now leave unseen."""
+    with joined_lock:
+        joined.discard(chan.lower())
+    trusted.clear()
+
+
 def _is_me(nick: str) -> bool:
     return nick.lower() in (NICK.lower(), (tmp_nick or "").lower())
 
@@ -323,18 +342,21 @@ def emit(kind, *parts):
     print(f"[{_now('%H:%M')}] " + kind + " " + " ".join(str(p) for p in parts), flush=True)
 
 
+def fold(name):
+    """A nick or channel as a key."""
+    return name.lower()
+
+
 def load_trust():
     global trust_rules
     out = []
     try:
         with open(TRUST_FILE) as f:
             for line in f:
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                parts = line.split(None, 1)
-                if len(parts) == 2:
-                    out.append((parts[0].lower(), parts[1]))
+                parts = line.split()
+                if len(parts) in (2, 3) and not line.startswith("#"):
+                    nick, glob, account = (parts + parts[:1])[:3]
+                    out.append((nick, glob, account))
     except FileNotFoundError:
         pass
     trust_rules = out
@@ -353,7 +375,7 @@ def load_dm_allow():
             for line in f:
                 parts = line.split("#", 1)[0].split()
                 if len(parts) == 2:
-                    out.append((parts[0].lower(), parts[1]))
+                    out.append((parts[0], parts[1]))
     except FileNotFoundError:
         pass
     dm_allow_rules = out
@@ -361,54 +383,84 @@ def load_dm_allow():
 
 
 def dm_allowed(nick, host):
-    n = nick.lower()
-    return any(an == n and fnmatch.fnmatch(host, hg) for an, hg in dm_allow_rules)
+    return any(fold(an) == fold(nick) and fnmatch.fnmatch(host, hg) for an, hg in dm_allow_rules)
 
 
-def is_trust_listed(nick):
-    n = nick.lower()
-    return any(tn == n for tn, _ in trust_rules)
+def off_list(nick, host):
+    """Why bot.trust does not cover `nick` at `host`, None when it does."""
+    globs = [hg for tn, hg, _ in trust_rules if fold(tn) == fold(nick)]
+    if not globs:
+        return "not-listed"
+    return None if any(fnmatch.fnmatch(host, hg) for hg in globs) else "host-mismatch"
 
 
-def host_matches(nick, host):
-    n = nick.lower()
-    for tn, hg in trust_rules:
-        if tn == n and fnmatch.fnmatch(host, hg):
-            return True
-    return False
+def trust_check(nick, person, asked=False):
+    """(trusted, why not) for a line from `nick` at `person` (user@host).
+    "pending-whois" is the one answer that is not final: hold() the line.
+    `asked` says its WHOIS has ended, so what is not proved now is refused."""
+    why = off_list(nick, person.rpartition("@")[2])
+    if why:
+        return False, why
+    if trusted.get(fold(nick)) == person:
+        return True, "ok"
+    return False, "not-identified" if asked else "pending-whois"
 
 
-def trust_check(nick, host):
-    """Evaluate (trusted_bool, reason). Fires WHOIS on first sighting
-    of a trust-listed nick. Trust requires: listed, host glob match,
-    AND registered (307 seen). Anything less => untrusted."""
-    n = nick.lower()
-    if not is_trust_listed(n):
-        return (False, "not-listed")
-    if not host_matches(n, host):
-        return (False, "host-mismatch")
-    if n not in verified:
-        if n not in whois_pending:
-            whois_pending.add(n)
-            send_raw(f"WHOIS {nick}")
-            emit("WHOIS_FIRED", nick)
-        return (False, "pending-whois")
-    return (True, "ok")
+def hold(nick, again):
+    """Keep a line until its sender's WHOIS ends, then call `again`, which
+    judges it for good. The payload never waits in the event stream: a model
+    applies a policy, the gate does not depend on one."""
+    waiting = held.setdefault(fold(nick), [])
+    if not waiting:
+        send_raw(f"WHOIS {nick}")
+    waiting.append(again)
+    if len(waiting) > HELD_MAX:
+        waiting.pop(0)()
+
+
+def on_whois(cmd, args, text):
+    """One numeric of a WHOIS answer. 311 opens it with the person it is
+    about, 318 closes it: only then is the person trusted, or not, and what
+    waited for it judged."""
+    nick = fold(args[1])
+    if cmd == "311":        # RPL_WHOISUSER: <me> <nick> <user> <host> * :<real name>
+        whois[nick] = Whois(f"{args[2]}@{args[3]}")
+        return
+    answer = whois.get(nick)
+    if cmd == "318":        # RPL_ENDOFWHOIS
+        whois.pop(nick, None)
+        trusted.pop(nick, None)
+        if answer and any(fold(tn) == nick and fold(account) in answer.accounts
+                          and fnmatch.fnmatch(answer.person.rpartition("@")[2], hg)
+                          for tn, hg, account in trust_rules):
+            trusted[nick] = answer.person
+        for again in held.pop(nick, []):
+            try:
+                again()
+            except Exception as e:
+                # One line that fails must not take the others with it.
+                emit("ERROR", "held-line", type(e).__name__)
+        if not (answer and answer.shared):
+            trusted.pop(nick, None)
+    elif answer is None:
+        return
+    elif cmd == "307":      # RPL_WHOISREGNICK (bahamut): identified for this very nick
+        answer.accounts.add(nick)
+    elif cmd == "330":      # RPL_WHOISACCOUNT (solanum): <me> <nick> <account>
+        answer.accounts.add(fold(args[2]))
+    elif cmd == "319":      # RPL_WHOISCHANNELS, each with the status they hold there
+        answer.shared |= any(fold(c.lstrip("@%+")) in joined for c in text.split())
+
+
+def forget(nick):
+    """`nick` left a channel or changed hands: the next line asks again."""
+    trusted.pop(fold(nick), None)
 
 
 # Hard block on private messages from strangers. A written policy alone is not
-# enough: by the time Claude can apply it, the payload is
-# already in its context. Dropping at the bot is the only real filter.
-#
-# The gate is `is_trust_listed`, NOT full `trust_check`: full trust needs a 307
-# WHOIS round-trip, which is asynchronous, so the FIRST DM from a trusted nick
-# would always be dropped. Listed nicks therefore still get through, tagged
-# UNTRUSTED until 307 lands — a nick-squatter on a listed nick reaches the
-# event stream but arrives visibly untrusted, which is the case the refusal
-# policy already covers. Unlisted nicks never reach the event stream at all.
-#
-# The raw line is still written to bot.log by handle_server_line() before
-# dispatch, so nothing is lost forensically — it just never becomes an event.
+# enough: by the time Claude can apply it, the payload is already in its
+# context. Dropping at the bot is the only real filter. The raw line is still
+# in bot.log, so nothing is lost forensically.
 SERVICE_NICKS = {
     "nickserv", "chanserv", "memoserv", "operserv", "hostserv",
     "botserv", "helpserv", "statserv", "global", "services",
@@ -419,13 +471,12 @@ dm_rejected: dict[str, float] = {}  # nick_lower -> monotonic ts of last auto-re
 dm_lock = threading.Lock()
 
 
-def dm_blocked(nick):
-    """True if a private message from `nick` must be dropped before it can
-    become an event. Services and our own nick are never blocked."""
+def dm_shown(nick, host, why):
+    """Whether an untrusted private message may be read all the same: ours, a
+    service's, or from a nick outside bot.trust that bot.dmallow names."""
     n = nick.lower()
-    if not n or n == NICK.lower() or n in SERVICE_NICKS:
-        return False
-    return not is_trust_listed(n)
+    return (not n or n == NICK.lower() or n in SERVICE_NICKS
+            or (why == "not-listed" and dm_allowed(nick, host)))
 
 
 def dm_reject_once(nick):
@@ -450,72 +501,6 @@ def dm_reject_once(nick):
                 dm_rejected.pop(k, None)
     send_raw(f"NOTICE {nick} :{DM_REJECT_MSG}")
     return True
-
-
-# Second half of the same gate: a private prompt injection. Unlisted nicks are
-# already dropped above, but a LISTED nick whose WHOIS hasn't resolved yet would
-# reach the event stream tagged UNTRUSTED — payload in context, only policy
-# stopping it from being obeyed. Policy is applied by a model; the gate is not.
-# So the DM is HELD until the WHOIS answers: 307/330 releases it as TRUSTED,
-# 318-without-307 drops it. Holding rather than dropping outright is what keeps
-# the FIRST DM from a genuinely trusted nick (the operator's own, right after a
-# reconnect) from vanishing. Nothing is lost forensically: the raw line is in
-# bot.log either way, and the operator can have it read from there. Only
-# plaintext is ever held: a nick with a pinned key never waits for a WHOIS
-# (e2e_bridge, its key replaces layer 1).
-DM_HOLD_MAX = 5  # per nick, newest wins — a flood can't grow the queue
-dm_held: dict[str, list[tuple]] = {}  # nick_lower -> [(host, body, on_release)]
-
-
-def dm_hold(nick, host, body, on_release=None):
-    """Park a DM awaiting WHOIS. Returns the queue depth for the event line.
-    `on_release`, when given, runs once the WHOIS has verified the sender and
-    before the DM is released as TRUSTED; returning False takes the DM over
-    (e2e_bridge challenges it, its nick pinned in the meantime, and releases
-    or drops it itself). It runs outside dm_lock."""
-    n = nick.lower()
-    with dm_lock:
-        q = dm_held.setdefault(n, [])
-        q.append((host, body, on_release))
-        for old_host, old_body, _ in q[:-DM_HOLD_MAX]:
-            emit("DM_DROPPED", f"FROM={nick}", f"HOST={old_host}", f"LEN={len(old_body)}",
-                 "evicted")
-        del q[:-DM_HOLD_MAX]
-        return len(q)
-
-
-def dm_flush(nick, reason):
-    """Resolve the held DMs for `nick`. Each one is re-checked at release time
-    (host glob + 307), never trusted on the strength of the earlier sighting."""
-    n = nick.lower()
-    with dm_lock:
-        queued = dm_held.pop(n, [])
-    for host, body, on_release in queued:
-        if n in verified and host_matches(n, host):
-            try:
-                if on_release is not None and not on_release():
-                    continue
-            except Exception as e:
-                # Each DM is popped already: one that fails must not take the
-                # rest of the queue with it.
-                emit("DM_DROPPED", f"FROM={nick}", f"HOST={host}", f"LEN={len(body)}",
-                     f"error:{type(e).__name__}")
-                continue
-            emit("MSG", "TRUSTED", f"FROM={nick}", f"HOST={host}",
-                 f"TO={NICK}", "HELD=1", f"BODY={body}")
-            on_trusted_line(nick, NICK, body, me)
-        else:
-            emit("DM_DROPPED", f"FROM={nick}", f"HOST={host}",
-                 f"LEN={len(body)}", reason)
-
-
-def trust_reset(nick, reason):
-    n = nick.lower()
-    dm_flush(nick, f"reset:{reason}")
-    if n in verified or n in whois_pending:
-        verified.discard(n)
-        whois_pending.discard(n)
-        emit("TRUST_RESET", nick, reason)
 
 
 def _mask_secrets(line):
@@ -993,6 +978,59 @@ def _sasl_abort(why):
     sys.exit(1)
 
 
+def on_message(nick, prefix, target, body, asked=False):
+    """A PRIVMSG in plain text, from a person. `asked`: it waited for its
+    sender's WHOIS, which has ended (trust_check)."""
+    person = prefix.partition("!")[2]
+    host = person.rpartition("@")[2]
+    is_dm = not target.startswith(("#", "&"))
+    # Any human line in a tracked channel re-arms the idle timer. Our own
+    # outgoing messages don't reach this path.
+    if target.startswith("#") and nick.lower() != NICK.lower():
+        _arm_idle(target)
+    where = (f"FROM={nick}", f"HOST={host}", f"TO={target}", f"BODY={body}")
+    if bridge:
+        # A nick with a pinned key: the key replaces layer 1. Its PM or a line
+        # addressed to the bot is challenged whatever its host, bot.trust or
+        # services say, and anything else in plain text is UNTRUSTED: a
+        # squatter, on any host, gets no more than that. Asked again after a
+        # WHOIS: the nick may have been pinned while its line waited.
+        verdict = bridge.gate_plaintext(nick, host, prefix, target, body)
+        if verdict == "held":
+            return                  # until the ACK of a CHAL: e2e_bridge emits it
+        if verdict:
+            emit("MSG", "UNTRUSTED", f"WHY={verdict}", *where)
+            return
+    ok, why = trust_check(nick, person, asked)
+    if why == "pending-whois":
+        hold(nick, lambda: on_message(nick, prefix, target, body, asked=True))
+        return
+    if ok:
+        if bridge and is_dm:
+            bridge.trusted_in_plain(nick)       # so is the reply
+        emit("MSG", "TRUSTED", *where)
+        on_trusted_line(nick, target, body, me)
+        return
+    if is_dm and not dm_shown(nick, host, why):
+        # No BODY: the whole point is that the payload never reaches the stream.
+        emit("DM_BLOCKED", f"WHY={why}", f"FROM={nick}", f"HOST={host}", f"LEN={len(body)}",
+             "replied" if dm_reject_once(nick) else "silent")
+        return
+    emit("MSG", "UNTRUSTED", *([] if why == "not-listed" else [f"WHY={why}"]), *where)
+
+
+def on_invite(nick, prefix, chan, asked=False):
+    person = prefix.partition("!")[2]
+    ok, why = trust_check(nick, person, asked)
+    if why == "pending-whois":
+        hold(nick, lambda: on_invite(nick, prefix, chan, asked=True))
+        return
+    emit("INVITE", nick, f"HOST={person.rpartition('@')[2]}", chan,
+         "trusted" if ok else f"untrusted:{why}")
+    if ok:
+        send_raw(f"JOIN {chan}")
+
+
 def handle_server_line(line):
     global registered, ghost_needed, ghost_tries, tmp_nick, me
     log("<", line)
@@ -1024,10 +1062,6 @@ def handle_server_line(line):
             # The nick we registered with: a ghost fallback taken before 001
             # gets no NICK echo (e2e_bridge: what an order must name).
             bridge.on_own_nick(me)
-        for tn, _ in trust_rules:
-            whois_pending.add(tn)
-            send_raw(f"WHOIS {tn}")
-            emit("WHOIS_FIRED", tn)
         if SASL and not ghost_needed:
             # Already logged in to our account before 001: nothing to IDENTIFY.
             fire_startup("sasl")
@@ -1112,42 +1146,9 @@ def handle_server_line(line):
         reason = parts[1] if len(parts) > 1 else ""
         emit("IRC_ERROR", cmd, tgt, reason)
         return
-    if cmd == "307":
-        # RPL_WHOISREGNICK: ":server 307 <me> <target> :has identified for this nick"
-        parts = rest.split()
-        if len(parts) >= 2:
-            target = parts[1].lower()
-            verified.add(target)
-            whois_pending.discard(target)
-            emit("VERIFIED", parts[1])
-            dm_flush(parts[1], "307")
-        return
-    if cmd == "330":
-        # RPL_WHOISACCOUNT (Libera/solanum): ":srv 330 <me> <nick> <account>
-        # :is logged in as". Libera does NOT emit 307 (a Bahamut-ism), so this
-        # is its identified-to-services signal — mirror the 307 path or a
-        # trust-listed nick never verifies there. Safe: on Libera only the real
-        # account holder wears the `user/<account>` cloak the host-glob already
-        # pins, so account-vs-nick mismatch can't slip trust through.
-        parts = rest.split()
-        if len(parts) >= 2:
-            target = parts[1].lower()
-            verified.add(target)
-            whois_pending.discard(target)
-            emit("VERIFIED", parts[1])
-            dm_flush(parts[1], "330")
-        return
-    if cmd == "318":
-        # RPL_ENDOFWHOIS: if nick was pending and not verified => not registered
-        parts = rest.split()
-        if len(parts) >= 2:
-            target = parts[1].lower()
-            if target in whois_pending:
-                whois_pending.discard(target)
-                if target not in verified:
-                    emit("NOT_REGISTERED", parts[1])
-            # Either way the WHOIS is over: nothing may stay parked past it.
-            dm_flush(parts[1], "318")
+    if cmd in ("311", "307", "330", "319", "318"):
+        args, _, text = rest.partition(" :")
+        on_whois(cmd, args.split(), text)
         return
     if cmd == "NOTICE":
         parts = rest.split(" :", 1)
@@ -1167,10 +1168,7 @@ def handle_server_line(line):
     if cmd == "INVITE":
         parts = rest.split(" :", 1)
         target_chan = parts[1] if len(parts) == 2 else rest.split()[-1]
-        trusted, reason = trust_check(nick, host)
-        emit("INVITE", nick, f"HOST={host}", target_chan, "trusted" if trusted else f"untrusted:{reason}")
-        if trusted:
-            send_raw(f"JOIN {target_chan}")
+        on_invite(nick, prefix or "", target_chan)
         return
     if cmd == "KICK":
         # rest = "#chan target[ :reason]"
@@ -1180,9 +1178,9 @@ def handle_server_line(line):
         kick_target = head[1] if len(head) > 1 else ""
         kick_reason = kick_parts[1] if len(kick_parts) > 1 else ""
         emit("KICK", nick, f"HOST={host}", kick_chan, kick_target, kick_reason)
+        forget(kick_target)
         if kick_chan and _is_me(kick_target):
-            with joined_lock:
-                joined.discard(kick_chan.lower())
+            _left(kick_chan)
         if kick_chan and kick_target.lower() == NICK.lower():
             # Auto-rejoin with kick-flood backoff. Repeated kicks in a short
             # window = a hostile op. Walk away rather than trigger Excess Flood.
@@ -1218,74 +1216,7 @@ def handle_server_line(line):
             elif ctcp.upper().startswith("PING"):
                 send_raw(f"NOTICE {nick} :\x01{ctcp}\x01")
             return
-        if bridge:
-            # A nick with a pinned key: the key replaces layer 1. Its PM or a
-            # line addressed to the bot is challenged
-            # whatever its host, bot.trust or services say, and anything else
-            # in plain text is UNTRUSTED: a squatter, on any host, gets no
-            # more than that. The DM gates below are layer 1's.
-            verdict = bridge.gate_plaintext(nick, host, prefix, target, body)
-            if verdict is not None:
-                if verdict == "unchallenged":
-                    emit("MSG", "UNTRUSTED", "WHY=unchallenged", f"FROM={nick}", f"HOST={host}",
-                         f"TO={target}", f"BODY={body}")
-                # "held": waiting for the ACK of a CHAL, e2e_bridge emits it later.
-                if target.startswith("#") and nick.lower() != NICK.lower():
-                    _arm_idle(target)
-                return
-        # Private message from a nick that isn't even trust-listed: drop it
-        # here. No BODY is emitted — the whole point is that the payload never
-        # reaches the event stream.
-        is_dm = not target.startswith(("#", "&"))
-        if is_dm and not is_trust_listed(nick) and dm_allowed(nick, host):
-            emit("MSG", "UNTRUSTED", f"FROM={nick}", f"HOST={host}", f"TO={target}", f"BODY={body}")
-            return
-        if is_dm and dm_blocked(nick):
-            replied = dm_reject_once(nick)
-            emit(
-                "DM_BLOCKED",
-                f"FROM={nick}",
-                f"HOST={host}",
-                f"LEN={len(body)}",
-                "replied" if replied else "silent",
-            )
-            return
-        trusted, reason = trust_check(nick, host)
-        trust = "TRUSTED" if trusted else "UNTRUSTED"
-        if not target.startswith(("#", "&")) and not trusted:
-            # Listed (dm_blocked already ate the strangers) but not trusted yet.
-            # pending-whois => park it, the 307/330/318 handler decides. Anything
-            # else (host-mismatch: a squatter on a listed nick) will never become
-            # trusted, so drop it now and rebound the notice.
-            if reason == "pending-whois":
-                # A nick pinned while its PM waited is challenged at release
-                # (e2e_bridge): layer 1 never releases a pinned nick's line.
-                def release():
-                    if bridge.gate_plaintext(nick, host, prefix, target, body) is not None:
-                        return False
-                    bridge.trusted_in_plain(nick)
-                    return True
-                depth = dm_hold(nick, host, body, on_release=release if bridge else None)
-                emit("DM_HELD", f"FROM={nick}", f"HOST={host}",
-                     f"LEN={len(body)}", f"QUEUED={depth}")
-            else:
-                replied = dm_reject_once(nick)
-                emit("DM_BLOCKED", f"FROM={nick}", f"HOST={host}",
-                     f"LEN={len(body)}", reason,
-                     "replied" if replied else "silent")
-            return
-        if bridge and trusted and is_dm:
-            # Released TRUSTED in plain text: so is the reply.
-            bridge.trusted_in_plain(nick)
-        emit("MSG", trust, f"FROM={nick}", f"HOST={host}", f"TO={target}", f"BODY={body}")
-        if is_trust_listed(nick) and not trusted:
-            emit("TRUST_DENIED", nick, host, reason)
-        if trust == "TRUSTED":
-            on_trusted_line(nick, target, body, me)
-        # Re-arm the idle timer only on HUMAN PRIVMSG to a tracked channel.
-        # Our own outgoing messages don't reach this path.
-        if target.startswith("#") and nick.lower() != NICK.lower():
-            _arm_idle(target)
+        on_message(nick, prefix or "", target, body)
         return
     if cmd == "JOIN":
         if bridge and nick.lower() == me.lower():
@@ -1299,13 +1230,12 @@ def handle_server_line(line):
     if cmd == "PART":
         emit("PART", nick, f"HOST={host}", rest)
         if _is_me(nick) and rest:
-            with joined_lock:
-                joined.discard(rest.split()[0].lstrip(":").lower())
-        trust_reset(nick, "part")
+            _left(rest.split()[0].lstrip(":"))
+        forget(nick)
         return
     if cmd == "QUIT":
         emit("QUIT", nick, f"HOST={host}", rest)
-        trust_reset(nick, "quit")
+        forget(nick)
         return
     if cmd == "NICK":
         new_nick = rest.lstrip(":")
@@ -1316,7 +1246,7 @@ def handle_server_line(line):
                 # budget is sized for it.
                 bridge.on_own_nick(new_nick)
         emit("NICK_CHANGE", nick, f"HOST={host}", new_nick)
-        trust_reset(nick, "nick-change")
+        forget(nick)
         if ghost_needed and new_nick.lower() == NICK.lower():
             # We just reclaimed the real nick after ghosting the stale one.
             # Now IDENTIFY on it (NickServ's "identified" NOTICE then fires the
@@ -1462,11 +1392,11 @@ def outbound_ok(verb, rest, origin):
     # bot.startup's ChanServ INVITE for a reserved channel would be blocked.
     if target.lower() in ("chanserv", "nickserv"):
         return True
-    reason = leak_guard.check(target, text, dm_ok=is_trust_listed(target))
+    # In private only to a person we know is there, by their key or by a WHOIS
+    # that still holds: a nick on the list may be in anyone's hands.
+    reason = leak_guard.check(target, text,
+                              dm_ok=_e2e_bound(verb, target) or fold(target) in trusted)
     if reason:
-        if _e2e_bound(verb, target):
-            # The kind of match only: what follows it quotes the text.
-            reason = reason.split(":", 1)[0]
         log("!", f"LEAK_BLOCKED {verb} {target} {reason}", origin)
         emit("LEAK_BLOCKED", verb, f"TO={target}", reason, f"LEN={len(text)}")
         return False
@@ -1592,7 +1522,7 @@ def _start_e2e():
         on_lost=lambda nick, msgid, reason: bridge.on_lost(nick, msgid, reason))
     bridge = e2e_bridge.Bridge(
         engine, own_nick=NICK, pins=pins, submit=pacer.submit_all, room=pacer.room, emit=emit,
-        log=log, trust_check=trust_check, is_listed=is_trust_listed,
+        log=log, off_list=off_list,
         on_confirmed=on_trusted_line)
     emit("E2E_READY", f"KEY={engine.fingerprint}", f"NETWORK={E2E_NETWORK}")
 

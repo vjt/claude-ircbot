@@ -28,8 +28,7 @@ class Harness:
         self.dir = tempfile.mkdtemp()
         self.clock = Clock()
         self.events, self.logs, self.confirmed = [], [], []
-        self.listed = {"alice", "bob"}
-        self.trust = {"alice": (True, "ok"), "bob": (True, "ok")}
+        self.off_list = {"alice": None, "bob": None}    # why bot.trust does not cover them
         self.to_alice = []
         self.urgent = {}        # msgid -> seconds: what the bridge handed to the pacer as urgent
         self.reactive = set()   # msgids the bridge handed to the pacer as reactive
@@ -44,8 +43,7 @@ class Harness:
             self.bot, own_nick=BOT, pins=self.pins, submit=self.submit,
             room=lambda nick: self.room, emit=self.emit,
             log=lambda d, line, origin=None: self.logs.append(f"{d} {line}"),
-            trust_check=lambda n, h: self.trust.get(n.lower(), (False, "not-listed")),
-            is_listed=lambda n: n.lower() in self.listed,
+            off_list=lambda n, h: self.off_list.get(n.lower(), "not-listed"),
             on_confirmed=lambda n, t, b, own_nick: self.confirmed.append((n, t, b)),
             clock=self.clock)
         self.bridge.on_isupport(["NETWORK=ExampleNet", "CASEMAPPING=ascii"])
@@ -111,14 +109,10 @@ class Harness:
     def gate(self, body, target="#chan", nick="alice", host=HOST):
         return self.bridge.gate_plaintext(nick, host, f"{nick}!v@{host}", target, body)
 
-    def layer_one_fails(self, reason):
+    def layer_one_fails(self, why):
         """alice, still pinned, as layer 1 sees her: off the trust list, or on
-        it from the wrong host, or never answered by services."""
-        if reason == "not-listed":
-            self.listed.discard("alice")
-            del self.trust["alice"]
-        else:
-            self.trust["alice"] = (False, reason)
+        it from the wrong host."""
+        self.off_list["alice"] = why
 
 
 class BridgeTest(unittest.TestCase):
@@ -162,24 +156,24 @@ class BridgeTest(unittest.TestCase):
 
     def test_strangers_get_nothing_not_even_keys(self):
         self.h.say("hi", sender="eve", host="evil.example")
-        self.assertTrue(any(e.startswith("E2E_BLOCKED FROM=eve") for e in self.h.events))
+        self.assertTrue(any(e.startswith("E2E_BLOCKED WHY=not-listed FROM=eve") for e in self.h.events))
         self.assertEqual(self.h.bot_wire, [])
         self.assertEqual(self.h.msgs(), [])
 
     def test_listed_nick_without_a_pin_from_the_wrong_host_is_blocked(self):
         bob = self.h._engine("bob", pins={BOT: self.h.bot.fingerprint})
         self.h.alice = bob
-        self.h.trust["bob"] = (False, "host-mismatch")
+        self.h.off_list["bob"] = "host-mismatch"
         self.h.say("i am bob", sender="bob", host="evil.example")
         self.assertEqual(self.h.msgs(), [])
         self.assertEqual(self.h.bot_wire, [])   # not even KEYS for a squatter
-        self.assertTrue(any(e.startswith("E2E_BLOCKED FROM=bob") and e.endswith("host-mismatch")
+        self.assertTrue(any(e.startswith("E2E_BLOCKED WHY=host-mismatch FROM=bob")
                             for e in self.h.events))
 
     def test_the_pinned_key_is_trusted_whatever_layer_one_says(self):
         # The key replaces layer 1: no host glob, no trust list, no services
         # (a network may have none) and no WHOIS to wait for.
-        for reason in ("host-mismatch", "pending-whois", "not-listed"):
+        for reason in ("host-mismatch", "not-listed"):
             with self.subTest(reason=reason):
                 self.setUp()
                 self.h.layer_one_fails(reason)
@@ -624,7 +618,7 @@ class BridgeTest(unittest.TestCase):
 
     def test_a_pinned_order_is_confirmed_whatever_layer_one_says(self):
         line = f"{BOT}: riavvia"
-        for reason in ("host-mismatch", "pending-whois", "not-listed"):
+        for reason in ("host-mismatch", "not-listed"):
             for target in ("#chan", BOT):
                 with self.subTest(reason=reason, target=target):
                     self.setUp()

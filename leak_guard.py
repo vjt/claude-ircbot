@@ -25,7 +25,8 @@ lists the channels, and the instance that sits in one appends what it hears to
 a shared store the others read on every check. `bot.reserved` is per
 deployment and untracked (a reserved channel's name is itself reserved);
 `bot.reserved.example` shows the format.
-DMs to trust-listed nicks pass: telling a trusted user in private is allowed.
+A trusted person may be told in private: a DM passes when it goes encrypted, or
+to a nick whose holder the bot has just checked (bot.py, trust_check).
 """
 
 import os

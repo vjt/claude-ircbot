@@ -143,8 +143,8 @@ class PinsFile:
 
 
 class Bridge:
-    def __init__(self, engine, *, own_nick, pins, submit, room, emit, log, trust_check,
-                 is_listed, on_confirmed, clock=time.monotonic):
+    def __init__(self, engine, *, own_nick, pins, submit, room, emit, log, off_list,
+                 on_confirmed, clock=time.monotonic):
         self.engine = engine
         self.own_nick = own_nick
         self._pins = pins                # PinsFile
@@ -154,8 +154,7 @@ class Bridge:
         self._room = room                # nick -> whether the pacer can take a text message
         self._emit = emit
         self._log = log                  # (direction, line, origin)
-        self._trust_check = trust_check
-        self._is_listed = is_listed
+        self._off_list = off_list        # (nick, host) -> why bot.trust does not cover it, or None
         self._on_confirmed = on_confirmed  # (nick, target, body, own_nick): a line its ACK released TRUSTED
         self._clock = clock
         self._lock = threading.RLock()
@@ -217,14 +216,11 @@ class Bridge:
             # Layer 1 is the gate for a nick without a pin (read again under
             # the lock below). A pinned nick's gate is its key: the engine
             # answers whoever holds it, and raises an alarm at any other key.
-            if not self._is_listed(nick):
+            why = self._off_list(nick, host)
+            if why:
                 # Strangers get nothing: no keys, no rebound (same gate as DMs).
-                self._emit("E2E_BLOCKED", f"FROM={nick}", f"HOST={host}", f"LEN={len(body)}")
-                return
-            trusted, reason = self._trust_check(nick, host)
-            if not trusted and reason == "host-mismatch":
-                self._emit("E2E_BLOCKED", f"FROM={nick}", f"HOST={host}", f"LEN={len(body)}",
-                           reason)
+                self._emit("E2E_BLOCKED", f"WHY={why}", f"FROM={nick}", f"HOST={host}",
+                           f"LEN={len(body)}")
                 return
         with self._lock:
             frag = framing.parse(body)

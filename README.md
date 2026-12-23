@@ -367,25 +367,31 @@ Lines starting with `#` are comments; blank lines ignored.
 
 Trust is the combination of three checks, ALL required:
 
-1. **Nick listed** in `bot.trust` (one `<nick> <host_glob>` per line).
+1. **Nick listed** in `bot.trust` (one `<nick> <host_glob> [account]` per
+   line).
 2. **Host matches the glob** (`fnmatch`, e.g. `*.example.org`) — defends
    against nick-only impersonation if services lapse.
-3. **Registered & identified to services** — confirmed via
-   `RPL_WHOISREGNICK` (numeric `307`). A one-shot `WHOIS` fires on the
-   first sighting of a trust-listed nick (and for every entry at connect),
-   the result is cached, and the cache resets on `PART` / `QUIT` / `NICK`
-   change.
+3. **Identified to services**, as one `WHOIS` shows: `307` (identified for
+   this nick) or `330` with the account in the third column, the nick itself
+   when there is none.
+
+Trust goes to a person, not to a nick. A line from a listed nick at a matching
+host waits for the `WHOIS` of its sender, and is `TRUSTED` only if the answer
+is about the same `user@host` the line came from. The bot then knows that
+person for as long as it shares a channel with them, where it would see them
+leave: a `PART`, `KICK`, `QUIT` or `NICK` ends it, and so does the bot leaving a
+channel. Without a shared channel every line asks again.
 
 If any check fails, a channel message is still emitted, as `MSG UNTRUSTED`,
-and for a listed nick a `TRUST_DENIED` line records the reason. A private
-message from a listed nick is emitted only once all three pass: it waits
-for the `WHOIS` (`DM_HELD`) and is dropped if that fails (`DM_DROPPED`), or
-at once if its host does not match the glob (`DM_BLOCKED`). A private
-message from a nick not listed is dropped at once (`DM_BLOCKED`), unless
-`bot.dmallow`, below, lets it through. A dropped message never shows its
-text. `INVITE` auto-join is gated on the same check. A nick with a pinned
-E2E key takes another path for its messages (below, "Trust, with a pinned
-key"); its `INVITE` still takes this one.
+with `WHY=host-mismatch` or `WHY=not-identified` for a listed nick. A private
+message is dropped instead (`DM_BLOCKED WHY=…`), one from a nick not listed
+too, unless `bot.dmallow`, below, lets it through. A dropped message never
+shows its text. `INVITE` auto-join is gated on the same check. A nick with a
+pinned E2E key takes another path for its messages (below, "Trust, with a
+pinned key"); its `INVITE` still takes this one.
+
+What is said in a reserved channel may be told in private (`SAY alice …`) only
+to a person known in this sense, or encrypted.
 
 The actual "who can command the agent" logic still lives in the agent's
 system prompt — the bot only decides what to tag as trusted. The bot is
@@ -394,8 +400,9 @@ transport.
 Example `bot.trust`:
 
 ```
-# <nick> <host_glob>
+# <nick> <host_glob> [account]
 alice *.example.org
+bob   user/robert   robert
 ```
 
 `bot.dmallow`, in the same `<nick> <host_glob>` format, lets a nick outside

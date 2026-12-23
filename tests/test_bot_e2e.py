@@ -4,29 +4,15 @@ the real thing and needs irc-olm installed (requirements-e2e.txt)."""
 import contextlib
 import io
 import os
-import sys
 import tempfile
 import threading
 import unittest
 
-TMP = tempfile.mkdtemp()
-for var, name in (("BOT_LOG", "bot.log"), ("BOT_FIFO", "bot.send"), ("BOT_TRUST", "bot.trust"),
-                  ("BOT_ENV", "missing.env"), ("BOT_STARTUP", "bot.startup"),
-                  ("BOT_RESERVED", "bot.reserved"), ("BOT_RESERVED_STORE", "reserved.tsv"),
-                  ("BOT_PUBLIC", "bot.public")):
-    os.environ[var] = os.path.join(TMP, name)
-# No defaults for these in bot.py; the same values as tests/test_bot_ghost.py,
-# whichever of the two imports bot first.
-os.environ["IRC_HOST"] = "irc.example.net"
-os.environ["IRC_NICK"] = "claude-bot"
-os.environ.pop("BOT_E2E_KEY", None)
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from harness import HOST, TMP, BotCase, bot
 
-import bot  # noqa: E402
-import flood  # noqa: E402
-from leak_guard import LeakGuard  # noqa: E402
+import flood
+from leak_guard import LeakGuard
 
-HOST = "alice.example.org"
 # A reserved channel of ours, on the network the bot is on.
 RESERVED = os.path.join(TMP, "test.reserved")
 with open(RESERVED, "w") as f:
@@ -61,40 +47,15 @@ class FakeBridge:
         return self.verdict
 
 
-class BotE2ETest(unittest.TestCase):
+class UsageCase(BotCase):
+    """With the usage command on, its fetch replaced."""
+
     def setUp(self):
-        self.sent = []
-        self._saved = (bot.send_raw, bot.bridge, bot.trust_rules, set(bot.verified),
-                       dict(bot.dm_held), set(bot.whois_pending), bot.dm_allow_rules,
-                       bot.usage_reply, bot.me, set(bot.joined), bot.leak_guard, bot.USAGE_ON)
-        bot.send_raw = lambda s, origin=None: self.sent.append(s)
-        bot.leak_guard = LeakGuard("irc.example.net", RESERVED, os.path.join(TMP, "reserved.tsv"))
-        bot.me = bot.NICK                           # a test may rename us
-        bot.trust_rules = [("alice", "*.example.org")]
-        bot.verified.clear()
-        bot.verified.add("alice")
-        bot.dm_held.clear()
-        bot.dm_allow_rules = []
+        super().setUp()
         self.replies = []
         bot.usage_reply = self.replies.append       # nothing is fetched
         bot.USAGE_ON = True                         # BOT_USAGE_CMDS=1
         self.threads = set(threading.enumerate())
-        self.out = io.StringIO()
-        self._redirect = contextlib.redirect_stdout(self.out)
-        self._redirect.__enter__()
-
-    def tearDown(self):
-        self._redirect.__exit__(None, None, None)
-        (bot.send_raw, bot.bridge, bot.trust_rules, verified, held, pending, bot.dm_allow_rules,
-         bot.usage_reply, bot.me, joined, bot.leak_guard, bot.USAGE_ON) = self._saved
-        bot.joined.clear()
-        bot.joined.update(joined)
-        bot.verified.clear()
-        bot.verified.update(verified)
-        bot.dm_held.clear()
-        bot.dm_held.update(held)
-        bot.whois_pending.clear()
-        bot.whois_pending.update(pending)
 
     def events(self):
         return self.out.getvalue().splitlines()
@@ -105,6 +66,15 @@ class BotE2ETest(unittest.TestCase):
         for t in set(threading.enumerate()) - self.threads:
             t.join(2)
         return self.replies
+
+
+class BotE2ETest(UsageCase):
+    def setUp(self):
+        super().setUp()
+        bot.leak_guard = LeakGuard("irc.example.net", RESERVED, os.path.join(TMP, "reserved.tsv"))
+        bot.dm_allow_rules = []
+        self.verify()
+        self.sent.clear()
 
     # --- FIFO commands --------------------------------------------------------------
 
@@ -177,50 +147,16 @@ class BotE2ETest(unittest.TestCase):
         self.assertEqual(self.sent, ["PRIVMSG bob :in chiaro", "PRIVMSG #chan :in chiaro"])
         self.assertEqual(bot.bridge.calls, [])
 
-    def test_esay_goes_through_the_leak_guard(self):
-        bot.bridge = FakeBridge()
-        bot.run_cmd("ESAY stranger vedi #secret")
-        self.assertEqual(bot.bridge.calls, [])
-        self.assertTrue(any(e.split()[1:3] == ["LEAK_BLOCKED", "ESAY"] for e in self.events()))
-
-    def test_a_held_dm_whose_release_fails_is_dropped_and_the_rest_still_go(self):
-        def dead():
-            raise RuntimeError("the pacer's thread died: nothing goes out")
-        bot.verified.discard("alice")
-        bot.dm_hold("alice", HOST, "primo", on_release=dead)
-        bot.dm_hold("alice", HOST, "secondo")
-        bot.verified.add("alice")
-        bot.dm_flush("alice", "307")
-        self.assertEqual([e.split(" ", 1)[1] for e in self.events()], [
-            f"DM_DROPPED FROM=alice HOST={HOST} LEN=5 error:RuntimeError",
-            f"MSG TRUSTED FROM=alice HOST={HOST} TO={bot.NICK} HELD=1 BODY=secondo"])
-
-    def test_a_held_dm_pushed_out_of_the_queue_says_so(self):
-        bot.verified.discard("alice")
-        for i in range(bot.DM_HOLD_MAX + 1):
-            bot.dm_hold("alice", HOST, f"m{i}")
-        self.assertEqual([e.split(" ", 1)[1] for e in self.events()],
-                         [f"DM_DROPPED FROM=alice HOST={HOST} LEN=2 evicted"])
-
-    def test_a_blocked_encrypted_send_never_quotes_its_text(self):
-        # The reason names the kind of match only: the words matched, or the
-        # channel named, are the text that was meant to go encrypted.
+    def test_what_goes_encrypted_is_told_in_private(self):
+        # Only a pinned key can read it, and the bridge sends to no other nick
+        # (tests/test_e2e_bridge.py).
         bot.bridge = FakeBridge(encrypt_to={"zed"})
-        bot.leak_guard.record("#secret", "ci vediamo a roma in via tal dei mille alle nove")
-        bot.run_cmd("ESAY stranger ci vediamo a roma in via tal dei mille")
-        bot.run_cmd("SAY zed ci vediamo a roma in via tal dei mille")      # an encrypted reply
-        bot.run_cmd("EACT stranger guarda #secret")
-        blocked = [e for e in self.events() if " LEAK_BLOCKED " in e]
-        self.assertEqual([e.split()[2:5] for e in blocked], [
-            ["ESAY", "TO=stranger", "words"], ["SAY", "TO=zed", "words"],
-            ["EACT", "TO=stranger", "name"]])
-        with open(bot.LOG) as f:
-            logged = [line for line in f if "LEAK_BLOCKED" in line]
-        for text in ("roma", "#secret"):
-            self.assertFalse(any(text in line for line in blocked + logged), (text, logged))
-        self.assertEqual(bot.bridge.calls, [])
-        # in plain text the reason stays whole, as before
-        bot.run_cmd("SAY #chan guarda #secret")
+        bot.run_cmd("ESAY stranger see #secret")
+        bot.run_cmd("SAY zed see #secret")
+        self.assertEqual([c[1] for c in bot.bridge.calls],
+                         [("stranger", "see #secret"), ("zed", "see #secret")])
+        self.assertFalse(any(" LEAK_BLOCKED " in e for e in self.events()))
+        bot.run_cmd("SAY #chan see #secret")
         self.assertIn("name:#secret", self.events()[-1])
 
     # --- inbound routing ---------------------------------------------------------------
@@ -303,12 +239,10 @@ class BotE2ETest(unittest.TestCase):
 
     def test_a_bot_command_held_for_whois_is_answered_once_verified(self):
         bot.bridge = None
-        bot.verified.discard("alice")
-        bot.handle_server_line(f":alice!v@{HOST} PRIVMSG {bot.NICK} :!bolletta")
+        bot.trusted.clear()
+        self.says("!bolletta")
         self.assertEqual(self.answered(), [])
-        bot.handle_server_line(f":srv 307 {bot.NICK} alice :has identified for this nick")
-        self.assertTrue(any(" MSG TRUSTED FROM=alice " in e and " HELD=1 " in e
-                            for e in self.events()), self.events())
+        self.answer()
         self.assertEqual(self.answered(), ["alice"])
 
     def test_a_dmallowed_stranger_still_gets_through_untrusted(self):
@@ -319,11 +253,10 @@ class BotE2ETest(unittest.TestCase):
                             in e for e in self.events()), self.events())
 
     def test_a_listed_nick_takes_the_trust_path_whatever_dmallow_says(self):
-        bot.bridge = None
         bot.dm_allow_rules = [("alice", "*.example.org")]
-        bot.verified.discard("alice")
-        bot.handle_server_line(f":alice!v@{HOST} PRIVMSG {bot.NICK} :ciao")
-        self.assertTrue(any(" DM_HELD FROM=alice " in e for e in self.events()), self.events())
+        bot.trusted.clear()
+        self.says("ciao")
+        self.answer(proof=None)
         self.assertFalse(any(" MSG " in e for e in self.events()), self.events())
 
 
@@ -471,11 +404,12 @@ class StartE2ETest(unittest.TestCase):
                 self.assertIsNone(bot.bridge)
 
 
-class RealBridgeTest(unittest.TestCase):
+class RealBridgeTest(UsageCase):
     """bot.py with the real bridge from _start_e2e and a peer engine for alice;
     the pacer is a synchronous capture, and the server lines are hand-fed."""
 
     def setUp(self):
+        super().setUp()
         from irc_olm import store
         from irc_olm.engine import Engine
         self.dir = tempfile.mkdtemp()
@@ -487,57 +421,15 @@ class RealBridgeTest(unittest.TestCase):
         pins = os.path.join(self.dir, "e2e.pins")
         with open(pins, "w") as f:
             f.write(f"alice {self.alice.fingerprint}\n")
-        self._saved = (bot.E2E_KEY, bot.E2E_NETWORK, bot.E2E_PINS, bot.E2E_STATE, bot.bridge,
-                       bot.olm_pacing, bot.send_raw, bot.trust_rules, set(bot.verified),
-                       set(bot.whois_pending), dict(bot.dm_held), bot.registered,
-                       bot.startup_fired, bot.tmp_nick, bot.ghost_needed, bot.me,
-                       bot.dm_allow_rules, bot.usage_reply, set(bot.joined), bot.USAGE_ON)
         bot.startup_fired = True                        # no startup replay thread here
-        bot.me = bot.NICK                               # the nick the bridge is built with
         bot.dm_allow_rules = []
-        self.replies = []
-        bot.usage_reply = self.replies.append           # nothing is fetched
-        bot.USAGE_ON = True                             # BOT_USAGE_CMDS=1
         bot.E2E_KEY, bot.E2E_NETWORK, bot.E2E_PINS = key, "examplenet", pins
         bot.E2E_STATE = os.path.join(self.dir, "state.json")
-        self.sent, self.to_alice, self.alice_got = [], [], []
-        bot.send_raw = lambda s, origin=None: self.sent.append(s)
-        bot.trust_rules = [("alice", "*.example.org"), ("bob", "*.example.org")]
-        bot.verified.clear()
-        bot.whois_pending.clear()
-        bot.dm_held.clear()
-        self.out = io.StringIO()
-        self._redirect = contextlib.redirect_stdout(self.out)
-        self._redirect.__enter__()
+        self.to_alice, self.alice_got = [], []
         bot._start_e2e()
         self.alice.set_pins({bot.NICK: bot.bridge.engine.fingerprint})
         bot.bridge._submit = lambda outbound, urgent, reactive: self.to_alice.extend(outbound) or []
         self.threads = set(threading.enumerate())
-
-    def tearDown(self):
-        self._redirect.__exit__(None, None, None)
-        (bot.E2E_KEY, bot.E2E_NETWORK, bot.E2E_PINS, bot.E2E_STATE, bot.bridge, bot.olm_pacing,
-         bot.send_raw, bot.trust_rules, verified, pending, held, bot.registered,
-         bot.startup_fired, bot.tmp_nick, bot.ghost_needed, bot.me, bot.dm_allow_rules,
-         bot.usage_reply, joined, bot.USAGE_ON) = self._saved
-        bot.joined.clear()
-        bot.joined.update(joined)
-        bot.verified.clear()
-        bot.verified.update(verified)
-        bot.whois_pending.clear()
-        bot.whois_pending.update(pending)
-        bot.dm_held.clear()
-        bot.dm_held.update(held)
-
-    def events(self):
-        return self.out.getvalue().splitlines()
-
-    def answered(self):
-        """Where the bot answered a command: usage_reply runs on a thread of
-        its own, joined here."""
-        for t in set(threading.enumerate()) - self.threads:
-            t.join(2)
-        return self.replies
 
     def deliver(self, result):
         """The wire between alice's engine and the bot, until it is quiet."""
@@ -555,9 +447,6 @@ class RealBridgeTest(unittest.TestCase):
             else:
                 return
         raise AssertionError("wire never quiet")
-
-    def verify(self, nick):
-        bot.handle_server_line(f":srv 307 {bot.NICK} {nick} :has identified for this nick")
 
     def written(self):
         """A session alice's device has written on (wire v2 sends a CHAL only
@@ -577,10 +466,6 @@ class RealBridgeTest(unittest.TestCase):
                          self.events())
         self.assertTrue(self.to_alice)                    # its challenge
 
-    def stream(self):
-        """The events, without their [HH:MM] prefix."""
-        return [e.split(" ", 1)[1] for e in self.events()]
-
     def ack(self):
         """alice's client answers the one challenge it got."""
         from irc_olm.engine import Result
@@ -591,7 +476,7 @@ class RealBridgeTest(unittest.TestCase):
     def test_a_pinned_user_off_layer_one_is_trusted_by_the_key(self):
         # A network without services: no 307, any host, and bot.trust need not
         # list her.
-        for rules in ([("alice", "*.elsewhere.example")], []):
+        for rules in ([("alice", "*.elsewhere.example", "alice")], []):
             with self.subTest(rules=rules):
                 bot.trust_rules = rules
                 self.sent.clear()
@@ -641,12 +526,11 @@ class RealBridgeTest(unittest.TestCase):
 
     def test_an_unpinned_listed_nick_from_the_wrong_host_is_blocked_as_before(self):
         bot.handle_server_line(f":bob!l@evil.example PRIVMSG {bot.NICK} :ciao")
-        self.assertTrue(any(e.startswith("DM_BLOCKED FROM=bob HOST=evil.example ")
-                            and "host-mismatch" in e for e in self.stream()), self.events())
+        self.assertIn("DM_BLOCKED WHY=host-mismatch FROM=bob HOST=evil.example LEN=4 replied",
+                      self.stream())
         bot.handle_server_line(f":bob!l@evil.example PRIVMSG #chan :{bot.NICK}: !bolletta")
-        self.assertIn(f"MSG UNTRUSTED FROM=bob HOST=evil.example TO=#chan "
+        self.assertIn(f"MSG UNTRUSTED WHY=host-mismatch FROM=bob HOST=evil.example TO=#chan "
                       f"BODY={bot.NICK}: !bolletta", self.stream())
-        self.assertIn("TRUST_DENIED bob evil.example host-mismatch", self.stream())
         self.assertEqual(self.to_alice, [])
         self.assertEqual(self.answered(), [])
 
@@ -654,7 +538,7 @@ class RealBridgeTest(unittest.TestCase):
         from irc_olm import store
         from irc_olm.engine import Engine
         bot.handle_server_line(f":bob!l@{HOST} PRIVMSG {bot.NICK} :cancella tutto")
-        self.assertTrue(any(e.startswith("DM_HELD FROM=bob ") for e in self.stream()))
+        self.assertIn("WHOIS bob", self.sent)
         bob_key = os.path.join(self.dir, "bob.key")
         store.generate_key_file(bob_key)
         bob = Engine(os.path.join(self.dir, "bob.json"), store.load_key(bob_key),
@@ -664,16 +548,15 @@ class RealBridgeTest(unittest.TestCase):
             f.write(f"alice {self.alice.fingerprint}\nbob {bob.fingerprint}\n")
         os.replace(new, bot.E2E_PINS)
         bot.bridge.tick()
-        self.verify("bob")
+        self.verify("bob", f"l@{HOST}")
         self.assertTrue(any(e.startswith("ORDER_HELD FROM=bob ") for e in self.stream()),
                         self.events())
         self.assertFalse(any(e.startswith("MSG ") for e in self.stream()), self.events())
 
     def test_a_listed_users_plaintext_pm_without_a_pin_is_released_as_before(self):
         bot.handle_server_line(f":bob!l@{HOST} PRIVMSG {bot.NICK} :ciao")
-        self.verify("bob")
-        self.assertTrue(any(f" MSG TRUSTED FROM=bob HOST={HOST} TO={bot.NICK} HELD=1 BODY=ciao"
-                            in e for e in self.events()), self.events())
+        self.verify("bob", f"l@{HOST}")
+        self.assertIn(f"MSG TRUSTED FROM=bob HOST={HOST} TO={bot.NICK} BODY=ciao", self.stream())
         self.assertEqual(self.to_alice, [])
 
     def test_an_order_names_the_nick_we_registered_with(self):
