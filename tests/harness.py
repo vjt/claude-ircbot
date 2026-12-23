@@ -32,10 +32,12 @@ class BotCase(unittest.TestCase):
         self.sent = []
         bot.send_raw = lambda s, origin=None, first=False: self.sent.append(s)
         bot.offer_raw = lambda s: self.sent.append(s) or True
+        bot.KICK_MAX = 0        # no rejoin after a kick: it would take a timer
         bot.bridge = None
         bot.me = bot.NICK
         bot.trust_rules = [("alice", "*.example.org", "alice"), ("bob", "*.example.org", "bob")]
-        for state in (bot.trusted, bot.whois, bot.held, bot.joined, bot.dm_rejected):
+        for state in (bot.trusted, bot.whois, bot.held, bot.joined, bot.dm_rejected,
+                      bot.kick_history):
             state.clear()
         self.out = io.StringIO()
         self._redirect = contextlib.redirect_stdout(self.out)

@@ -170,20 +170,14 @@ def load_env():
 
 ENV = load_env()
 NICKSERV_PASS = ENV.get("NICKSERV_PASS") or os.environ.get("NICKSERV_PASS") or ""
-startup_fired = False
 
-# Ghost-on-connect state. A line drop leaves our old connection holding NICK as
-# a ghost for ~7min (until the server ping-times it out). Every reconnect in
-# that window hit 433 pre-001 and just gave up -> registration never completed
-# -> recv timeout -> systemd restart -> flap loop for the whole 7min. Instead:
-# on a pre-001 433 take a throwaway nick to reach 001, GHOST the stale nick from
-# services, reclaim it, then IDENTIFY.
 registered = False      # True once we've received 001 (registration complete)
-ghost_needed = False    # True while we hold a temp nick and still want NICK back
-ghost_tries = 0         # reclaims re-sent after a 433: services can be slower than the 4s beat
-GHOST_RECLAIM_MAX = 5
-tmp_nick = None         # the throwaway nick we fell back to
 me = NICK               # the nick the server knows us by: 001's <me>, then our own NICK echoes
+
+# What services know us by, as the server says it: "nick" from our umode +r,
+# gone with the nick, "account" from a 900 or SASL's 903. Never read from what
+# NickServ writes: every package has its own words, in the user's language.
+identity: set[str] = set()
 
 # What the server's 005 says of names (RPL_ISUPPORT), these until it does.
 isupport = {"CHANTYPES": "#&", "PREFIX": "(ov)@+", "CASEMAPPING": "ascii"}
@@ -273,18 +267,19 @@ kick_lock = threading.Lock()
 KICK_WINDOW = 60.0
 KICK_MAX = 3
 
-# Channel convergence: every CONVERGE_SECS, bring the joined channels back in
-# line with the configured ones, so a ban, a kick past the rejoin limit or a
-# lost JOIN does not leave the bot out of a channel indefinitely. Configured =
-# the JOIN lines of bot.startup, re-read every tick so an edit takes effect
-# live. Joined = what the server echoed back for our own nick. Every missing
-# channel gets its startup lines replayed (ChanServ INVITE + JOIN). One
-# direction only: a channel joined by hand from the FIFO is never parted —
-# drop it from bot.startup and PART it if it must go.
+# What the bot is meant to be: NICK, identified when there is a password, and in
+# the channels bot.startup JOINs. converge_loop() brings it there after the 001,
+# as it learns more, and at every tick, CONVERGE_SECS apart: a nick held by our
+# own ghost after a line drop (the server takes minutes to miss it), services
+# that were away, a ban, a lost JOIN all heal the same way. bot.startup is read
+# again each time, so an edit takes effect live. One direction only: a channel
+# joined by hand from the FIFO is never parted; drop it from bot.startup and
+# PART it if it must go.
 CONVERGE_SECS = float(_cfg("BOT_CONVERGE_SECS", "120"))
+converge_now = threading.Event()    # something changed: do not wait for the tick
+converge_shown = "ok"               # what the last CONVERGE event said
+startup_done = False                # bot.startup has run whole, once
 joined: set[str] = set()
-joined_lock = threading.Lock()
-startup_done = False
 
 
 def _arm_idle(chan: str) -> None:
@@ -325,39 +320,69 @@ def _startup_lines():
 
 def _left(chan: str) -> None:
     """We are out of `chan`: whoever we knew there can now leave unseen."""
-    with joined_lock:
-        joined.discard(fold(chan))
+    joined.discard(fold(chan))
     trusted.clear()
 
 
 def _is_me(nick: str) -> bool:
-    return fold(nick) in (fold(NICK), fold(tmp_nick or ""))
+    return fold(nick) == fold(me)
+
+
+def _wanted(lines) -> dict[str, list[str]]:
+    """The channels bot.startup's lines JOIN, each with the lines about it (a
+    ChanServ INVITE, the JOIN)."""
+    words = [(line, [fold(w.lstrip(":")) for w in re.split("[ ,]+", line)]) for line in lines]
+    return {chan: [line for line, ws in words if chan in ws]
+            for _, ws in words if ws[0] == "join" for chan in ws[1:] if channel_of(chan)}
+
+
+def converge(tick: bool) -> None:
+    """One step from what we are to what we are meant to be."""
+    global converge_shown, startup_done
+    lines = _startup_lines()
+    wanted = _wanted(lines)
+    missing = [chan for chan in wanted if chan not in joined]
+    if tick:
+        wrong = " ".join([*([] if _is_me(NICK) else [f"nick={me}"]),
+                          *([] if identity or not NICKSERV_PASS else ["not-identified"]),
+                          *(["missing=" + ",".join(sorted(missing))] if missing else [])]) or "ok"
+        if wrong != converge_shown:
+            # Only on change: a channel we're banned from must not emit an
+            # event every tick for days.
+            emit("CONVERGE", wrong)
+            converge_shown = wrong
+    if not _is_me(NICK):
+        # Most likely our own ghost holds it. Services answer the GHOST when it
+        # is done, and the nick is asked for again then (on their NOTICE).
+        if NICKSERV_PASS:
+            send_raw(f"PRIVMSG NickServ :GHOST {NICK} {NICKSERV_PASS}")
+        if tick:
+            send_raw(f"NICK {NICK}")
+    elif NICKSERV_PASS and not identity:
+        send_raw(f"PRIVMSG NickServ :IDENTIFY {NICKSERV_PASS}")
+    # Channels wait for the identity, which may bring our vhost and our access,
+    # but no longer than a tick: services can be away for hours.
+    if not startup_done and (tick or not NICKSERV_PASS or (identity and _is_me(NICK))):
+        startup_done = True
+        for line in lines:
+            run_cmd(line)
+        emit("STARTUP_DONE", len(lines))
+    elif tick:
+        for line in dict.fromkeys(line for chan in missing for line in wanted[chan]):
+            run_cmd(line)
 
 
 def converge_loop() -> None:
-    last_missing: set[str] = set()
+    tick_at = None      # CONVERGE_SECS after the 001, and so on
     while True:
-        time.sleep(CONVERGE_SECS)
-        if not startup_done:
-            continue
-        lines = _startup_lines()
-        configured = {
-            fold(line.split()[1])
-            for line in lines
-            if line.split()[0].upper() == "JOIN" and len(line.split()) > 1
-        }
-        with joined_lock:
-            missing = configured - joined
-        if missing != last_missing:
-            # Only on change: a channel we're banned from must not emit an
-            # event every tick for days.
-            emit("CONVERGE", "missing=" + ",".join(sorted(missing)) if missing else "ok")
-            last_missing = missing
-        for chan in sorted(missing):
-            for line in lines:
-                if chan in (fold(tok.lstrip(":")) for tok in line.split()[1:]):
-                    process_cmd(line)
-                    time.sleep(0.5)
+        converge_now.wait(CONVERGE_SECS if tick_at is None else max(0, tick_at - time.monotonic()))
+        converge_now.clear()
+        if registered:
+            now = time.monotonic()
+            tick = tick_at is not None and now >= tick_at
+            if tick or tick_at is None:
+                tick_at = now + CONVERGE_SECS
+            converge(tick)
 
 
 stdout_lock = threading.Lock()
@@ -992,54 +1017,6 @@ def dcc_send(nick, name, origin=None, offer=None):
          f"ADDR={advertise}", f"PORT={port}", f"SIZE={size}")
 
 
-def run_startup():
-    try:
-        with open(STARTUP_FILE) as f:
-            lines = f.readlines()
-    except FileNotFoundError:
-        emit("STARTUP_DONE", "no-file")
-        return
-    count = 0
-    for raw in lines:
-        line = raw.rstrip("\r\n").strip()
-        if not line or line.startswith("#"):
-            continue
-        try:
-            process_cmd(line)
-            count += 1
-        except Exception as e:
-            emit("ERROR", "startup-fail", repr(e), line[:80])
-        time.sleep(0.5)
-    global startup_done
-    startup_done = True
-    emit("STARTUP_DONE", count)
-
-
-def fire_startup(reason):
-    global startup_fired
-    if startup_fired:
-        return
-    startup_fired = True
-    emit("STARTUP_FIRED", reason)
-    threading.Thread(target=run_startup, daemon=True).start()
-
-
-def _reclaim_after_ghost():
-    # GHOST is near-instant but async; give services a beat to kill the ghost,
-    # then reclaim the real nick. The server's echo of our own NICK change (in
-    # handle_server_line) fires IDENTIFY. This is wording-agnostic on purpose,
-    # so we don't depend on the exact "has been ghosted" NOTICE text, which
-    # differs between services packages (suxserv, atheme, ...).
-    time.sleep(4)
-    if ghost_needed:
-        send_raw(f"NICK {NICK}")
-        emit("NS_GHOST_RECLAIM", NICK)
-
-
-def _schedule_reclaim():
-    threading.Thread(target=_reclaim_after_ghost, daemon=True).start()
-
-
 def _sasl_abort(why):
     # Never fall back to registering unauthenticated: that is the leak SASL is
     # here to prevent. Leave, and let systemd's backoff try again later.
@@ -1114,7 +1091,7 @@ def on_words(kind, nick, prefix, target, line, asked=False):
 
 
 def handle_server_line(line):
-    global registered, ghost_needed, ghost_tries, tmp_nick, me
+    global registered, me
     log("<", line)
     if line.startswith("PING "):
         send_raw("PONG " + line[5:], first=True)
@@ -1137,28 +1114,14 @@ def handle_server_line(line):
 
     if cmd == "001":
         registered = True
-        emit("CONNECTED", NICK)
         if rest:
             me = rest.split()[0]
+        emit("CONNECTED", me)
         if bridge and rest:
             # The nick we registered with: a ghost fallback taken before 001
             # gets no NICK echo (e2e_bridge: what an order must name).
             bridge.on_own_nick(me)
-        if SASL and not ghost_needed:
-            # Already logged in to our account before 001: nothing to IDENTIFY.
-            fire_startup("sasl")
-        elif NICKSERV_PASS:
-            if ghost_needed:
-                # Our real nick is held (by our own ghost after a line drop):
-                # kill it from services, then reclaim + IDENTIFY (see below).
-                send_raw(f"PRIVMSG NickServ :GHOST {NICK} {NICKSERV_PASS}")
-                emit("NS_GHOST_SENT", NICK)
-                _schedule_reclaim()
-            else:
-                send_raw(f"PRIVMSG NickServ :IDENTIFY {NICKSERV_PASS}")
-                emit("NS_IDENTIFY_SENT")
-        else:
-            fire_startup("no-nickserv-pass")
+        converge_now.set()
         return
     if cmd == "CAP" and SASL and not registered:
         # ":srv CAP * ACK :sasl" / "NAK :sasl"
@@ -1174,10 +1137,23 @@ def handle_server_line(line):
         return
     if cmd == "903" and SASL:
         emit("SASL_OK")
+        identity.add("account")
         send_raw("CAP END")
         return
     if cmd in ("902", "904", "905", "906", "908") and SASL and not registered:
         _sasl_abort(f"{cmd} {rest}")
+        return
+    if cmd in ("900", "901") or (cmd == "MODE" and _is_me(rest.split(" ", 1)[0])):
+        # Services logged us in to an account or out of it, or our umodes changed.
+        known = bool(identity)
+        if cmd == "MODE":
+            for sign, modes in re.findall("([+-])([a-zA-Z]*)", rest.partition(" ")[2]):
+                if "r" in modes:
+                    (identity.add if sign == "+" else identity.discard)("nick")
+        else:
+            (identity.add if cmd == "900" else identity.discard)("account")
+        if bool(identity) != known:
+            converge_now.set()
         return
     if cmd == "005":
         # RPL_ISUPPORT: ":srv 005 <me> TOK TOK ... :are supported". The CHAL
@@ -1197,25 +1173,16 @@ def handle_server_line(line):
             bridge.on_isupport(tokens)
         return
     if cmd in ("433", "432", "437"):
+        refused = rest.split()[1:2]
+        if registered and refused == [NICK] and not _is_me(NICK):
+            return      # still held: converge_loop asks again
         emit("NICK_ERROR", cmd, rest)
         if not registered:
-            # Pre-registration collision, almost always our own lingering
-            # ghost. Grab a throwaway nick so registration completes and we
-            # reach 001 -> then GHOST the real nick and reclaim it. Random
-            # suffix so a second flap doesn't collide with the same temp.
-            tmp_nick = f"{NICK}-{random.randint(100, 999)}"
-            send_raw(f"NICK {tmp_nick}")
-            ghost_needed, ghost_tries = True, 0
-            emit("NICK_FALLBACK", tmp_nick)
-        elif ghost_needed and rest.split()[1:2] == [NICK]:
-            # Our reclaim beat the GHOST: services can take longer than the 4s
-            # beat to answer it (6s has been seen on atheme). Try again, a few
-            # times.
-            if ghost_tries < GHOST_RECLAIM_MAX:
-                ghost_tries += 1
-                _schedule_reclaim()
-            else:
-                emit("NS_GHOST_GIVEUP", NICK)
+            # Almost always our own lingering ghost. Register under a throwaway
+            # nick, a new one each time: converge_loop takes the real one back.
+            tmp = f"{NICK}-{random.randint(100, 999)}"
+            send_raw(f"NICK {tmp}")
+            emit("NICK_FALLBACK", tmp)
         return
     if cmd in ("464", "465"):
         emit("AUTH_ERROR", cmd, rest)
@@ -1230,6 +1197,8 @@ def handle_server_line(line):
         head = parts[0].split()
         tgt = head[1] if len(head) > 1 else ""
         reason = parts[1] if len(parts) > 1 else ""
+        if cmd == "401" and fold(tgt) == "nickserv" and not identity:
+            return      # services are away: CONVERGE says that we are not identified
         emit("IRC_ERROR", cmd, tgt, reason)
         return
     if cmd in ("311", "307", "330", "319", "318"):
@@ -1240,21 +1209,18 @@ def handle_server_line(line):
         parts = rest.split(" :", 1)
         tgt = parts[0]
         msg = parts[1] if len(parts) > 1 else ""
-        if nick.lower() == "nickserv" and NICKSERV_PASS:
-            # Services answer in their own language: the English and Italian
-            # wordings of success and failure.
-            low = msg.lower()
-            if any(k in low for k in ("identified", "accepted", "recognized", "riconosciuto", "autenticato", "accettata", "identificato")):
-                fire_startup("nickserv-ok")
-            elif any(k in low for k in ("incorrect", "invalid", "failed", "errata", "errato")):
-                emit("NS_IDENTIFY_FAIL", msg)
+        if NICKSERV_PASS and fold(nick) == "nickserv" and is_service(nick, host) and not _is_me(NICK):
+            send_raw(f"NICK {NICK}")    # whatever it answered, our ghost may be gone
         if nick and not _is_me(nick):
             on_words("NOTICE", nick, prefix, tgt, msg)
         return
     if cmd == "INVITE":
         parts = rest.split(" :", 1)
         target_chan = parts[1] if len(parts) == 2 else rest.split()[-1]
-        on_words("INVITE", nick, prefix or "", me, target_chan)
+        if fold(target_chan) not in joined and fold(target_chan) in _wanted(_startup_lines()):
+            send_raw(f"JOIN {target_chan}")     # we asked to be let in, or would have
+        else:
+            on_words("INVITE", nick, prefix or "", me, target_chan)
         return
     if cmd == "KICK":
         # rest = "#chan target[ :reason]"
@@ -1268,11 +1234,10 @@ def handle_server_line(line):
         forget(kick_target)
         if kick_chan and _is_me(kick_target):
             _left(kick_chan)
-        if kick_chan and kick_target.lower() == NICK.lower():
             # Auto-rejoin with kick-flood backoff. Repeated kicks in a short
             # window = a hostile op. Walk away rather than trigger Excess Flood.
             now = time.monotonic()
-            key = kick_chan.lower()
+            key = fold(kick_chan)
             with kick_lock:
                 history = [t for t in kick_history.get(key, []) if now - t < KICK_WINDOW]
                 history.append(now)
@@ -1307,13 +1272,12 @@ def handle_server_line(line):
         on_words(kind, nick, prefix or "", target, body)
         return
     if cmd == "JOIN":
-        if bridge and nick.lower() == me.lower():
+        if bridge and _is_me(nick):
             # Our own full mask, as receivers see it: sizes the E2E chunks.
             bridge.on_own_mask(prefix)
         emit("JOIN", nick, f"HOST={host}", rest.lstrip(":"))
         if _is_me(nick) and rest:
-            with joined_lock:
-                joined.add(fold(rest.split()[0].lstrip(":")))
+            joined.add(fold(rest.split()[0].lstrip(":")))
         return
     if cmd == "PART":
         chan, _, reason = rest.partition(" :")
@@ -1329,26 +1293,18 @@ def handle_server_line(line):
         return
     if cmd == "NICK":
         new_nick = rest.lstrip(":")
-        if nick.lower() == me.lower():
+        if _is_me(nick):
+            if fold(new_nick) != fold(me):
+                identity.discard("nick")
             me = new_nick
+            if _is_me(NICK):
+                converge_now.set()      # ours again: identify
             if bridge:
                 # Ours: the receivers now see another mask, and the E2E chunk
                 # budget is sized for it.
                 bridge.on_own_nick(new_nick)
         emit("NICK_CHANGE", nick, f"HOST={host}", new_nick)
         forget(nick)
-        if ghost_needed and new_nick.lower() == NICK.lower():
-            # We just reclaimed the real nick after ghosting the stale one.
-            # Now IDENTIFY on it (NickServ's "identified" NOTICE then fires the
-            # channel-join startup, so JOINs happen on the right nick). Under
-            # SASL we are logged in already, and atheme's "You are already
-            # logged in" would never fire it: start straight away.
-            ghost_needed = False
-            if SASL:
-                fire_startup("sasl")
-            elif NICKSERV_PASS:
-                send_raw(f"PRIVMSG NickServ :IDENTIFY {NICKSERV_PASS}")
-                emit("NS_IDENTIFY_SENT")
         return
     if cmd == "ERROR":
         emit("SERVER_ERROR", rest)

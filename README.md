@@ -185,7 +185,7 @@ names below are next to `bot.py`.
 | `BOT_USAGE_CMDS` | `0` | `1` = answer `!bolletta` / `!token` / `!usage`, see [Usage command](#usage-command-optional) |
 | `BOT_USAGE_CREDS` | `~/.claude/.credentials.json` | where that command reads Claude Code's OAuth token |
 | `BOT_USAGE_BUDGET` | — | a command printing the budget verdict as JSON `{"lines": [...]}`, led in that reply, see [Usage command](#usage-command-optional) |
-| `BOT_CONVERGE_SECS` | `120` | how often the joined channels are checked against `bot.startup`'s `JOIN`s, and the missing ones rejoined |
+| `BOT_CONVERGE_SECS` | `120` | how often the bot checks that it has `IRC_NICK`, is identified and is in `bot.startup`'s channels, and tries again for what is missing |
 | `BOT_LOG` | `bot.log` | raw traffic log, both directions |
 | `BOT_FIFO` | `bot.send` | command inbox |
 | `BOT_TRUST` | `bot.trust` | trust list (see below) |
@@ -366,16 +366,29 @@ own stdout stream) and picks the FIFO per message:
 As a unit, that is one more copy of `systemd/claude-ircbot.service.example`
 with those lines uncommented (see [systemd](#systemd)).
 
-### NickServ auth & startup replay
+### Nick, identity, channels
 
-On connect the bot reads `.env` (next to `bot.py`). If
-`NICKSERV_PASS=…` is set, the bot identifies to NickServ and waits for the
-confirmation notice; otherwise it skips straight to post-connect.
+The bot has one idea of what it is meant to be: `IRC_NICK`, identified to
+NickServ when `.env` (next to `bot.py`) has `NICKSERV_PASS=…`, in the channels
+that `bot.startup` joins. One loop brings it there, right after it connects and
+then every `BOT_CONVERGE_SECS`:
 
-Once authenticated (or immediately, if no password), the bot replays
-`bot.startup` — a plain text file of FIFO-style commands, one per line,
-with a 0.5 s delay between them. Use it to declare persistent joins and
-chanserv invites without baking them into `bot.py`:
+- **Nick.** Taken when it connects (after a line drop our old connection still
+  holds it for some minutes), the bot registers with a throwaway one, has
+  NickServ `GHOST` the old holder when there is a password, and asks for its own
+  back at every pass, so a nick changed by hand does not last either.
+- **Identity.** It identifies until the server says it is: umode `+r`, a `900`,
+  or SASL's `903`. Services away at connect are asked again at the next pass.
+- **Channels.** `bot.startup` runs once, whole, as soon as the bot is identified
+  (or connected, with no password), or at the first pass after that if it is
+  not. Later passes run only the lines of the channels it is not in. An `INVITE`
+  to one of these channels is accepted whoever sends it.
+
+What is still wrong at a pass is an event, once: `CONVERGE nick=… not-identified
+missing=#a,#b`, then `CONVERGE ok`.
+
+`bot.startup` is a plain text file of FIFO-style commands, one per line:
+persistent joins and ChanServ invites, without baking them into `bot.py`:
 
 ```
 # bot.startup
@@ -741,9 +754,8 @@ BOT_IDLE='#mychannel=300-1200,#quiet=1800-5400'
 
 When the bot is kicked, it asks ChanServ for an invite and rejoins 2 s
 later. More than 3 kicks from the same channel within 60 s and it gives up
-(`KICK_GIVEUP`) instead of feeding a kick flood; the channel convergence
-loop tries again later, every `BOT_CONVERGE_SECS`, if `bot.startup` joins
-it. The `KICK` event is still emitted so the agent sees it and can adjust
+(`KICK_GIVEUP`) instead of feeding a kick flood; a channel of `bot.startup` is
+tried again at the next pass, `BOT_CONVERGE_SECS` later at most. The `KICK` event is still emitted so the agent sees it and can adjust
 behavior.
 
 ## Companions

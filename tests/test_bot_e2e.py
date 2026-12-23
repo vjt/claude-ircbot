@@ -421,7 +421,6 @@ class RealBridgeTest(UsageCase):
         pins = os.path.join(self.dir, "e2e.pins")
         with open(pins, "w") as f:
             f.write(f"alice {self.alice.fingerprint}\n")
-        bot.startup_fired = True                        # no startup replay thread here
         bot.dm_allow_rules = []
         bot.E2E_KEY, bot.E2E_NETWORK, bot.E2E_PINS = key, "examplenet", pins
         bot.E2E_STATE = os.path.join(self.dir, "state.json")
@@ -564,7 +563,7 @@ class RealBridgeTest(UsageCase):
         # echoes no NICK for it, the 001 is addressed to it.
         bot.registered = False
         bot.handle_server_line(f":srv 433 * {bot.NICK} :Nickname is already in use")
-        fallback = bot.tmp_nick
+        fallback = self.sent[-1].removeprefix("NICK ")
         self.assertIn(f"NICK {fallback}", self.sent)
         bot.handle_server_line(f":srv 001 {fallback} :Welcome to the network")
         self.assertEqual(bot.bridge.own_nick, fallback)
@@ -575,7 +574,7 @@ class RealBridgeTest(UsageCase):
     def test_whoever_takes_the_fallback_nick_after_the_reclaim_moves_nothing(self):
         bot.registered = False
         bot.handle_server_line(f":srv 433 * {bot.NICK} :Nickname is already in use")
-        fallback = bot.tmp_nick
+        fallback = self.sent[-1].removeprefix("NICK ")
         bot.handle_server_line(f":srv 001 {fallback} :Welcome to the network")
         bot.handle_server_line(f":{fallback}!claude@host.example NICK :{bot.NICK}")  # reclaimed
         bot.handle_server_line(f":{bot.NICK}!claude@host.example JOIN :#chan")
