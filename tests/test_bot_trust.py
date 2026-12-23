@@ -217,7 +217,7 @@ class PrivateReplyTest(BotCase):
     def test_a_listed_nick_nobody_checked_is_not_told(self):
         bot.run_cmd("SAY alice see #secret")
         self.assertEqual(self.sent, [])
-        self.assertTrue(any(e.startswith("LEAK_BLOCKED SAY TO=alice") for e in self.stream()))
+        self.assertTrue(any(e.startswith("LEAK_BLOCKED PRIVMSG TO=alice") for e in self.stream()))
 
     def test_a_known_person_is(self):
         self.verify()
@@ -227,9 +227,9 @@ class PrivateReplyTest(BotCase):
 
 class DmRejectTest(BotCase):
     def test_a_stranger_is_told_once_and_only_if_it_was_sent(self):
-        bot.offer_raw = lambda s: False
+        offer, bot.outbox.offer = bot.outbox.offer, lambda line: False
         self.assertFalse(bot.dm_reject_once("eve"))
-        bot.offer_raw = lambda s: self.sent.append(s) or True
+        bot.outbox.offer = offer
         self.assertTrue(bot.dm_reject_once("eve"))
         self.assertFalse(bot.dm_reject_once("Eve"))
         self.assertEqual(self.sent, [f"NOTICE eve :{bot.DM_REJECT_MSG}"])

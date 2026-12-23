@@ -5,6 +5,7 @@ import io
 import os
 import sys
 import tempfile
+import types
 import unittest
 
 TMP = tempfile.mkdtemp()
@@ -30,8 +31,8 @@ class BotCase(unittest.TestCase):
         self._saved = {n: v.copy() if isinstance(v, (dict, set, list)) else v
                        for n, v in vars(bot).items() if not n.startswith("__")}
         self.sent = []
-        bot.send_raw = lambda s, origin=None, first=False: self.sent.append(s)
-        bot.offer_raw = lambda s: self.sent.append(s) or True
+        put = lambda line, origin=None, first=False: self.sent.append(line) or True  # noqa: E731
+        bot.outbox = types.SimpleNamespace(put=put, offer=put, close=lambda: [])
         bot.KICK_MAX = 0        # no rejoin after a kick: it would take a timer
         bot.bridge = None
         bot.me = bot.NICK

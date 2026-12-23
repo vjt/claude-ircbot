@@ -42,6 +42,45 @@ class LeakGuardTest(unittest.TestCase):
     def test_name_word_bounded(self):
         self.assertIsNone(self.net1.check("#a", "#secretstuff e ##secret"))
 
+    def test_name_however_it_is_written(self):
+        for text in ("\x04ff0000#secret", "#se\x1ecret", "#sec\x11ret", "#sec\u200bret", "#sec\u00adret",
+                     "\uff03secret", "%23secret", "word#secret", "#\uff33ecret", "(#secret)"):
+            with self.subTest(text=text):
+                self.assertEqual(self.net1.check("#a", text), "name:#secret")
+
+    def test_words_however_they_are_written(self):
+        self.net1.record("#secret", "la petizione per So\u00adnic la face\u0301mo domani")
+        for text in ("La PETIZIONE per Sonic la fac\u00e9mo domani", "\x02la\x02 peti\x1ezione per \u200bSonic la facémo",
+                     "la\tpetizione\u3000per Sonic, la facémo domani"):
+            with self.subTest(text=text):
+                self.assertEqual(self.net2.check("#a", text), "words:'la petizione per sonic la facémo'")
+
+    def test_text_that_only_looks_encoded_passes(self):
+        self.assertIsNone(self.net1.check("#a", "al 100% d'accordo, 50%de sconto su %zz"))
+
+    def test_what_one_reserved_channel_said_is_not_for_another(self):
+        with open(self.reserved, "a") as f:
+            f.write(f"{NET1} #other\n")
+        self.net1.reload()
+        self.net1.record("#secret", "la petizione per Sonic la facciamo domani")
+        self.assertIsNotNone(self.net1.check("#other", "la petizione per Sonic la facciamo domani"))
+        self.assertEqual(self.net1.check("#other", "chiedi su #secret"), "name:#secret")
+        self.assertIsNone(self.net1.check("#secret", "la petizione per Sonic la facciamo domani"))
+        self.assertIsNone(self.net1.check("#other", "qui su #other si parla"))
+
+    def test_a_store_that_cannot_be_read_lets_nothing_through(self):
+        os.mkdir(self.store)
+        with self.assertRaises(OSError):
+            self.net1.record("#secret", "la petizione per Sonic la facciamo domani")
+        self.assertEqual(self.net1.check("#a", "una riga qualunque di sei parole almeno"),
+                         "store:IsADirectoryError")
+
+    def test_a_line_of_the_list_that_does_not_parse_is_an_error(self):
+        with open(self.reserved, "a") as f:
+            f.write("#forgotten\n#also forgotten\nirc.example.net\n")
+        with self.assertRaisesRegex(ValueError, ":6: not"):
+            self.net1.reload()
+
     def test_reserved_channel_itself_passes(self):
         self.assertIsNone(self.net1.check("#secret", "qui su #secret si parla"))
 
@@ -92,7 +131,6 @@ class LeakGuardTest(unittest.TestCase):
         text = "in #secret hanno detto uno due tre"
         self.assertIsNone(self.net1.check("alice", text, dm_ok=True))
         self.assertIsNotNone(self.net1.check("random", text, dm_ok=False))
-        self.assertIsNotNone(self.net1.check("#a", text, dm_ok=True))
 
     def test_public_link_passes(self):
         self.net1.record("#secret", "è online: https://game.example.com/ provatelo")

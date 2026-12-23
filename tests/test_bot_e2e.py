@@ -147,16 +147,24 @@ class BotE2ETest(UsageCase):
         self.assertEqual(self.sent, ["PRIVMSG bob :in chiaro", "PRIVMSG #chan :in chiaro"])
         self.assertEqual(bot.bridge.calls, [])
 
-    def test_what_goes_encrypted_is_told_in_private(self):
-        # Only a pinned key can read it, and the bridge sends to no other nick
-        # (tests/test_e2e_bridge.py).
+    def test_a_blocked_encrypted_send_never_quotes_its_text(self):
+        # The reason names the kind of match only: the words matched, or the
+        # channel named, are the text that was meant to go encrypted.
         bot.bridge = FakeBridge(encrypt_to={"zed"})
-        bot.run_cmd("ESAY stranger see #secret")
-        bot.run_cmd("SAY zed see #secret")
-        self.assertEqual([c[1] for c in bot.bridge.calls],
-                         [("stranger", "see #secret"), ("zed", "see #secret")])
-        self.assertFalse(any(" LEAK_BLOCKED " in e for e in self.events()))
-        bot.run_cmd("SAY #chan see #secret")
+        bot.leak_guard.record("#secret", "ci vediamo a roma in via tal dei mille alle nove")
+        bot.run_cmd("ESAY stranger ci vediamo a roma in via tal dei mille")
+        bot.run_cmd("SAY zed ci vediamo a roma in via tal dei mille")      # an encrypted reply
+        bot.run_cmd("EACT stranger guarda #secret")
+        blocked = [e for e in self.events() if " LEAK_BLOCKED " in e]
+        self.assertEqual([e.split()[2:] for e in blocked], [
+            ["E2E", "TO=stranger", "words"], ["E2E", "TO=zed", "words"], ["E2E", "TO=stranger", "name"]])
+        with open(bot.LOG) as f:
+            logged = [line for line in f if "LEAK_BLOCKED E2E" in line]
+        for text in ("roma", "#secret"):
+            self.assertFalse(any(text in line for line in blocked + logged), (text, logged))
+        self.assertEqual(bot.bridge.calls, [])
+        # in plain text the reason stays whole, as before
+        bot.run_cmd("SAY #chan guarda #secret")
         self.assertIn("name:#secret", self.events()[-1])
 
     # --- inbound routing ---------------------------------------------------------------

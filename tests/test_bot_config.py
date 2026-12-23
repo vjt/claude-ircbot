@@ -22,6 +22,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import bot  # noqa: E402
 
+open(bot.RESERVED_FILE, "a").close()     # named in the environment, so it must be there
+
 
 class TimeZoneTest(unittest.TestCase):
     def setUp(self):

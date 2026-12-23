@@ -621,12 +621,81 @@ def line_price(line):
     return flood.MODELS[FLOOD_MODEL](line, registered)
 
 
+# Commands whose first parameter is an address. All the rest a line has is words
+# for someone to read, and all of it with any other command (QUIT, AWAY, ...).
+ADDRESSED = {"PRIVMSG", "NOTICE", "SQUERY", "TOPIC", "JOIN", "PART", "KICK", "INVITE", "KNOCK", "MODE",
+             "NAMES", "LIST", "WHO", "WHOIS", "WHOWAS"}
+
+
+def leaking(lines):
+    """(command, target, reason) of the first words that `lines`, final IRC lines
+    that go together, must not say to who would read them; None if they may go.
+    Checked here, on what the server gets, and not on what the FIFO asked for:
+    it has many ways to ask."""
+    said = {}
+    for line in lines:
+        cmd, args = read_line(line)
+        to, words = (args[0], args[1:]) if args and cmd in ADDRESSED else ("", args)
+        for target in to.split(","):
+            said.setdefault((cmd, target), []).extend(words)
+    for (cmd, target), words in said.items():
+        text = " ".join(words)
+        # Services are asked about the reserved channel by its name.
+        if NICKSERV_PASS and NICKSERV_PASS in text and fold(target) != "nickserv":
+            return cmd, target, "password"
+        if text and fold(target) not in ("chanserv", "nickserv"):
+            # In private only to a person we know is there, by a WHOIS that
+            # still holds: a nick on the list may be in anyone's hands.
+            reason = leak_guard.check(channel_of(target) or target, text, dm_ok=fold(target) in trusted)
+            if reason:
+                return cmd, target, reason
+    return None
+
+
+def remember(target, text):
+    """What is said in a reserved channel, by anyone, is not for elsewhere."""
+    try:
+        leak_guard.record(channel_of(target), text)
+    except OSError as e:
+        emit("ERROR", "leak-guard", "what was said in a reserved channel is not guarded:", repr(e))
+
+
+def _leak_blocked(cmd, target, reason, origin):
+    log("!", f"LEAK_BLOCKED {cmd} {target} {reason}", origin)
+    emit("LEAK_BLOCKED", cmd, f"TO={target}", reason)
+
+
+def send_encrypted(target, text, action, origin):
+    """To a pinned key, whoever holds the nick, and what is reserved only to a
+    person of bot.trust."""
+    listed = any(fold(nick) == fold(target) for nick, _, _ in trust_rules)
+    if reason := leak_guard.check(target, text, dm_ok=listed):
+        # The kind of match only: what follows it quotes the text.
+        _leak_blocked("E2E", target, reason.partition(":")[0], origin)
+    else:
+        bridge.send_text(target, text, action=action, origin=origin)
+
+
+def send_lines(lines, origin=None, first=False):
+    """Queue lines that go together for the server, all of them or, if one must
+    not leave (leaking()), none. They go in order, once the server would parse
+    each as it lands (flood.py); never blocks. `first` puts them ahead of the
+    lines queued without it (the FIFO's FIRST)."""
+    if leak := leaking(lines):
+        _leak_blocked(*leak, origin)
+        return
+    for s in lines:
+        if outbox is None or not outbox.put(s, origin, first):
+            _unsent(s, origin, "no-link")
+            continue
+        cmd, args = read_line(s)
+        if cmd in ("PRIVMSG", "NOTICE", "TOPIC") and len(args) > 1:
+            for target in args[0].split(","):
+                remember(target, args[1])
+
+
 def send_raw(s, origin=None, first=False):
-    """Queue a line for the server. It goes in order, once the server would
-    parse it as it lands (flood.py); never blocks. `first` puts it ahead of
-    the lines queued without it (the FIFO's FIRST)."""
-    if outbox is None or not outbox.put(s, origin, first):
-        _unsent(s, origin, "no-link")
+    send_lines([s], origin, first)
 
 
 def offer_raw(s):
@@ -692,14 +761,8 @@ def split_say(target, text, origin=None):
     space before the limit WITHOUT stripping or collapsing spaces; a single
     oversized word is hard-split on a utf-8 char boundary.
     """
-    b = text.encode("utf-8")
-    if len(b) <= MAX_BODY:
-        send_raw(f"PRIVMSG {target} :{text}", origin)
-        return
-    while b:
-        if len(b) <= MAX_BODY:
-            send_raw(f"PRIVMSG {target} :{b.decode('utf-8', errors='ignore')}", origin)
-            return
+    b, lines = text.encode("utf-8"), []
+    while len(b) > MAX_BODY:
         cut = b.rfind(b" ", 1, MAX_BODY + 1)
         if cut <= 0:
             cut = MAX_BODY
@@ -707,8 +770,9 @@ def split_say(target, text, origin=None):
                 cut -= 1
         else:
             cut += 1  # keep the breaking space on this chunk, don't strip it
-        send_raw(f"PRIVMSG {target} :{b[:cut].decode('utf-8', errors='ignore')}", origin)
+        lines.append(b[:cut])
         b = b[cut:]
+    send_lines([f"PRIVMSG {target} :{line.decode('utf-8')}" for line in [*lines, b] if line], origin)
 
 
 # !bolletta (alias !token, !usage): the Claude subscription usage, read from the
@@ -1108,9 +1172,9 @@ def handle_server_line(line):
     # told apart by its host, and without HOST= only the raw bot.log shows it.
     host = prefix.split("@", 1)[1] if prefix and "@" in prefix else ""
     rest = rest or ""
-    if cmd in ("PRIVMSG", "NOTICE", "TOPIC") and " :" in rest:
-        tgt, _, body = rest.partition(" :")
-        leak_guard.record(tgt.strip(), body)
+    if cmd in ("PRIVMSG", "NOTICE", "TOPIC", "332"):    # 332: the topic, as we join
+        *_, tgt, body = ["", "", *read_line(line)[1]]
+        remember(tgt, body)
 
     if cmd == "001":
         registered = True
@@ -1396,14 +1460,6 @@ def take_cmd(raw):
         run_cmd(line)
 
 
-def _e2e_bound(verb, target):
-    """Whether a FIFO command's text is meant to go encrypted: ESAY/EACT, or
-    a SAY/ACT the conversation's reply mode encrypts (e2e_bridge)."""
-    return verb in E2E_VERBS or (
-        verb in ("SAY", "ACT") and bridge is not None
-        and not channel_of(target) and bridge.wants_encryption(target))
-
-
 def _e2e_unescape(text):
     """ESAY/EACT text with `\\n` as a line break and `\\\\` as a backslash:
     the FIFO is one command per line, the encrypted message need not be
@@ -1417,7 +1473,10 @@ def _redacted(line):
     pointless if a failure echoed it in clear to bot.stdout.log."""
     verb, _, rest = line.partition(" ")
     target, _, text = rest.partition(" ")
-    encrypted = _e2e_bound(verb.partition(":")[0].upper(), target)
+    verb_ = verb.partition(":")[0].upper()
+    encrypted = verb_ in E2E_VERBS or (
+        verb_ in ("SAY", "ACT") and bridge is not None
+        and not channel_of(target) and bridge.wants_encryption(target))
     return f"{verb} {target} [{len(text.encode())} bytes]" if encrypted else line
 
 
@@ -1428,38 +1487,6 @@ def run_cmd(line):
         shown = _redacted(line)
         # The exception text can quote the line too: only its type then.
         emit("CMD_ERROR", "cmd-fail", repr(e) if shown == line else type(e).__name__, shown[:80])
-
-
-def outbound_ok(verb, rest, origin):
-    """Leak gate for every chat line the FIFO asks for (leak_guard.py).
-
-    RAW is parsed too, or `RAW PRIVMSG #x :...` would be the way around it.
-    A line to a reserved channel of ours is recorded here, since our own
-    words there are just as reserved as anyone else's.
-    """
-    if verb == "RAW":
-        m = re.match(r"(?i)(PRIVMSG|NOTICE|TOPIC)\s+(\S+)\s+:(.*)", rest)
-        if not m:
-            return True
-        target, text = m.group(2), m.group(3)
-    elif verb in ("SAY", "ACT", "NOTICE", *E2E_VERBS) and " " in rest:
-        target, text = rest.split(" ", 1)
-    else:
-        return True
-    # Services commands name the reserved channel by design: without this,
-    # bot.startup's ChanServ INVITE for a reserved channel would be blocked.
-    if target.lower() in ("chanserv", "nickserv"):
-        return True
-    # In private only to a person we know is there, by their key or by a WHOIS
-    # that still holds: a nick on the list may be in anyone's hands.
-    reason = leak_guard.check(target, text,
-                              dm_ok=_e2e_bound(verb, target) or fold(target) in trusted)
-    if reason:
-        log("!", f"LEAK_BLOCKED {verb} {target} {reason}", origin)
-        emit("LEAK_BLOCKED", verb, f"TO={target}", reason, f"LEN={len(text)}")
-        return False
-    leak_guard.record(target, text)
-    return True
 
 
 def process_cmd(line):
@@ -1476,13 +1503,11 @@ def process_cmd(line):
                  "allowed: [a-z0-9_-]{1,24}")
             return
     verb = verb.upper()
-    if not outbound_ok(verb, rest, origin):
-        return
     if verb in ("SAY", "ACT") and bridge and " " in rest:
         target, text = rest.split(" ", 1)
         if not channel_of(target) and bridge.wants_encryption(target):
             # The conversation is encrypted: so is the reply (e2e_bridge).
-            bridge.send_text(target, text, action=verb == "ACT", origin=origin)
+            send_encrypted(target, text, verb == "ACT", origin)
             return
     if verb in E2E_VERBS:
         # Never echo the text in a CMD_ERROR: it was meant to be encrypted.
@@ -1494,8 +1519,7 @@ def process_cmd(line):
         elif bridge is None:
             emit("CMD_ERROR", "e2e-off", verb, f"TO={target}", "BOT_E2E_KEY is not set")
         else:
-            bridge.send_text(target, _e2e_unescape(rest.split(" ", 1)[1]),
-                             action=verb == "EACT", origin=origin)
+            send_encrypted(target, _e2e_unescape(rest.split(" ", 1)[1]), verb == "EACT", origin)
     elif verb == "SAY":
         if " " not in rest:
             emit("CMD_ERROR", "SAY needs <target> <text>", repr(rest))
@@ -1610,6 +1634,8 @@ def check_config():
     if FLOOD_MODEL not in flood.MODELS:
         sys.exit(f"bot.py: BOT_FLOOD_MODEL={FLOOD_MODEL!r} is not one of "
                  f"{', '.join(flood.MODELS)} (see README, Configuration)")
+    if "BOT_RESERVED" in os.environ and not os.path.isfile(RESERVED_FILE):
+        sys.exit(f"bot.py: BOT_RESERVED={RESERVED_FILE!r} is not there: nothing would be reserved")
     try:
         ranges = parse_idle(IDLE_SPEC)
     except ValueError as e:
@@ -1634,6 +1660,7 @@ def main():
     check_config()
     load_trust()
     load_dm_allow()
+    emit("RESERVED_LOADED", f"N={len(leak_guard.reserved)}")
     _start_e2e()   # before connecting: the 005 that sizes E2E lines comes early
     ctx = ssl.create_default_context()
     if not TLS_VERIFY:

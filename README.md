@@ -56,7 +56,7 @@ your network if it has services. Nothing to `pip install` unless you turn on
    `bot.trust` lists who may give the agent orders: your nick and a glob of
    the host you connect from ([Trust model](#trust-model)). `bot.startup` is
    replayed once the bot has identified: joins, ChanServ invites
-   ([startup replay](#nickserv-auth--startup-replay)). Optionally, reserved
+   ([startup replay](#nick-identity-channels)). Optionally, reserved
    channels in `bot.reserved` (template: `bot.reserved.example`).
 
 3. **Try it in the foreground.**
@@ -209,7 +209,7 @@ The local files, all per deployment and gitignored:
 | `.env` | `NICKSERV_PASS=…` | — |
 | `bot.trust` | who may give the agent orders | [Trust model](#trust-model) |
 | `bot.dmallow` | who may DM the bot, untrusted | [Trust model](#trust-model) |
-| `bot.startup` | joins and invites replayed after auth | [below](#nickserv-auth--startup-replay) |
+| `bot.startup` | joins and invites replayed after auth | [below](#nick-identity-channels) |
 | `bot.reserved` | channels whose words and name never leave them | `bot.reserved.example` |
 | `bot.public` | links and text that are public anyway | `bot.public.example` |
 | `.claude/settings.local.json` | host-specific allow rules | [Permission gate](#permission-gate-claude-code-hook) |
@@ -218,10 +218,20 @@ The local files, all per deployment and gitignored:
 | `.claude/skills/{start,resume,close}/` | the session's bring-up and shutdown | `examples/skills/` |
 | `CLAUDE.md` | the agent's instructions | [Setup from zero](#setup-from-zero) |
 
-`bot.reserved` lists `<irc host> <#channel>` per line. Every line the FIFO
-asks the bot to send elsewhere is dropped (`LEAK_BLOCKED`) when it names one
-of those channels or repeats six words in a row said there in the last 24
-hours. One file for all instances, so the guard holds across networks too.
+`bot.reserved` lists `<irc host> <#channel>` per line. Every line the bot is
+about to send, whatever its command, is dropped (`LEAK_BLOCKED`) when it tells
+anyone outside one of those channels its name or six words in a row said there
+in the last 24 hours, compared as they read, without colours or invisible
+characters. One file for all instances, so the guard holds across networks too.
+In private only a person of `bot.trust` may be told, encrypted or once the bot
+knows who holds the nick ([Trust model](#trust-model)). The NickServ password is
+never sent to anyone else either.
+
+`RESERVED_LOADED N=…` at startup says how many channels are guarded. The guard
+fails closed: a `BOT_RESERVED` that names no file or a line that does not parse
+stops the bot, and with a store it cannot read nothing is sent. It is no more
+than a net under the agent's own rules: a paraphrase, a sentence sent in pieces
+shorter than six words, or look-alike letters pass.
 
 `bot.public` is what the operator declares public: a link, or a line of an
 announcement, per line. The guard lets those words through even when they were
@@ -429,7 +439,8 @@ nick with a pinned E2E key takes another path for its messages (below, "Trust,
 with a pinned key"); its `INVITE` still takes this one.
 
 What is said in a reserved channel may be told in private (`SAY alice …`) only
-to a person known in this sense, or encrypted.
+to a person known in this sense, or encrypted to a nick listed here; anyone else
+gets `LEAK_BLOCKED`.
 
 The actual "who can command the agent" logic still lives in the agent's
 system prompt — the bot only decides what to tag as trusted. The bot is
