@@ -46,6 +46,8 @@ class BotCase(unittest.TestCase):
 
     def tearDown(self):
         self._redirect.__exit__(None, None, None)
+        if bot.state_lock:
+            bot.state_lock.close()
         for n, v in self._saved.items():
             setattr(bot, n, v)
 

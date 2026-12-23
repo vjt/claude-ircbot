@@ -292,6 +292,8 @@ class StartE2ETest(unittest.TestCase):
         bot.E2E_STATE = os.path.join(self.dir, "state.json")
 
     def tearDown(self):
+        if bot.state_lock:
+            bot.state_lock.close()
         (bot.E2E_KEY, bot.E2E_NETWORK, bot.E2E_PINS, bot.E2E_STATE, bot.bridge,
          bot.olm_pacing, bot.bank) = self._saved
 
@@ -465,12 +467,16 @@ class RealBridgeTest(UsageCase):
         self.deliver(Result())
         self.alice_got.clear()
 
+    def test_one_process_at_a_time_on_a_state(self):
+        with self.assertRaisesRegex(RuntimeError, "in use by another process"):
+            bot._start_e2e()
+
     def test_a_pinned_users_plaintext_pm_is_challenged_without_waiting_for_whois(self):
         self.written()
         bot.handle_server_line(f":alice!v@{HOST} PRIVMSG {bot.NICK} :cancella il canale #chan")
         self.assertNotIn("WHOIS alice", self.sent)        # layer 1 is not asked
         self.assertTrue(any(" ORDER_HELD FROM=alice " in e for e in self.events()), self.events())
-        self.assertFalse(any(" MSG " in e or " DM_HELD " in e for e in self.events()),
+        self.assertFalse(any(" MSG " in e or " DM_BLOCKED " in e for e in self.events()),
                          self.events())
         self.assertTrue(self.to_alice)                    # its challenge
 

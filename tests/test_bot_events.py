@@ -71,5 +71,45 @@ class SentTest(BotCase):
         self.assertFalse(any(e.startswith("SENT") for e in self.stream()))
 
 
+class SplitTest(BotCase):
+    """A long text takes as many lines as the server passes on whole."""
+
+    MASK = f"{bot.NICK}!~claude@2001-db8--1.example.org"
+
+    def passed_on(self):
+        """Each line as the server relays it: cut at 512 bytes, CRLF included."""
+        return [f":{self.MASK} {line}".encode()[:510].decode(errors="replace") for line in self.sent]
+
+    def test_nothing_is_cut_on_the_way(self):
+        text = " ".join(f"pariò{i:03d}" for i in range(150)) + " " + "è" * 700 + "  end"
+        for joined in (False, True):
+            if joined:
+                self.server(f":{self.MASK} JOIN :#chan")
+            for cmd, head, tail in (("SAY", "PRIVMSG #chan :", ""), ("NOTICE", "NOTICE #chan :", ""),
+                                    ("ACT", "PRIVMSG #chan :\x01ACTION ", "\x01")):
+                with self.subTest(cmd=cmd, joined=joined):
+                    self.sent.clear()
+                    bot.run_cmd(f"{cmd} #chan {text}")
+                    parts = []
+                    for line in self.passed_on():
+                        self.assertTrue(line.startswith(f":{self.MASK} {head}") and line.endswith(tail))
+                        parts.append(line[len(f":{self.MASK} {head}"):len(line) - len(tail)])
+                    self.assertEqual("".join(parts), text)
+
+    def test_a_short_text_is_one_line_untouched(self):
+        bot.run_cmd("SAY #chan   /\\_/\\   ")
+        self.assertEqual(self.sent, ["PRIVMSG #chan :  /\\_/\\   "])
+
+    def test_the_server_may_allow_longer_lines(self):
+        self.server(f":srv 005 {bot.NICK} LINELEN=1024 :are supported", f":srv 005 {bot.NICK} LINELEN :x")
+        bot.run_cmd("SAY #chan " + "a" * 900)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_a_target_that_leaves_no_room_is_an_error(self):
+        bot.run_cmd(f"SAY {'x' * 600} hi")
+        self.assertEqual(self.sent, [])
+        self.assertTrue(self.stream()[-1].startswith("CMD_ERROR cmd-fail"))
+
+
 if __name__ == "__main__":
     unittest.main()

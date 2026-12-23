@@ -176,10 +176,11 @@ names below are next to `bot.py`.
 | `IRC_IDENT` / `IRC_REAL` | `claude` / repo URL | registration |
 | `IRC_BIND` | unset (kernel picks) | source address to connect from |
 | `IRC_SASL` | `0` | `1` = SASL PLAIN (nick + `NICKSERV_PASS`) before registration, for networks that cloak only once you are identified |
-| `IRC_TLS_VERIFY` | `1` | `0` skips certificate checks, for networks whose certs do not validate; never where a password crosses the link |
+| `IRC_TLS_VERIFY` | `1` | `0` skips certificate checks, for networks whose certs do not validate; refused with a NickServ password |
 | `BOT_IDLE` | unset (no idle ticks) | `#chan=MIN-MAX[,#chan=MIN-MAX…]`, seconds, see [Idle tick](#idle-tick) |
 | `BOT_TZ` | unset (host local time) | IANA zone of the `bot.log` and event-stream timestamps, e.g. `Europe/Rome` |
 | `BOT_FLOOD_MODEL` | `bahamut` | the server's flood control, which paces every line the bot writes: `bahamut`, or `ircd2` for IRCnet's ircd 2.11 (its 005 says `PENALTY`), see [Pacing](#pacing) |
+| `BOT_NICKSERV` | `NickServ` | where the password goes; `NickServ@<services server>` on a network that has that address, so that no user can hold it |
 | `BOT_SERVICES_HOST` | `*` (any host) | glob of the host the network's services speak from (`services.example.net`); a nick such as `NickServ` counts as a service only from there. Set it wherever there are services |
 | `BOT_DM_REJECT` | `I only talk in channels, not in private.` | NOTICE sent (once per 6 h per nick) to a stranger who DMs the bot; empty = none |
 | `BOT_USAGE_CMDS` | `0` | `1` = answer `!bolletta` / `!token` / `!usage`, see [Usage command](#usage-command-optional) |
@@ -198,7 +199,7 @@ names below are next to `bot.py`.
 | `BOT_E2E_KEY` | unset (E2E off) | Olm pickle key, see [encrypted queries](#end-to-end-encrypted-queries-optional) |
 | `BOT_E2E_NETWORK` | unset | network id the Olm state is bound to (required with the key) |
 | `BOT_E2E_PINS` | unset | the operator's pinned keys (required with the key) |
-| `BOT_E2E_STATE` | `~/.local/state/claude-ircbot/<network>.e2e.json` | Olm account and sessions, mode 600 |
+| `BOT_E2E_STATE` | `~/.local/state/claude-ircbot/<network>.e2e.json` | Olm account and sessions, mode 600; one process at a time (`<file>.lock`) |
 
 The DCC knobs (`BOT_DCC_*`) are documented where `bot.py` defines them.
 

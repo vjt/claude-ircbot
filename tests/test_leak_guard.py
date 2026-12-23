@@ -1,4 +1,5 @@
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -178,6 +179,19 @@ class LeakGuardTest(unittest.TestCase):
             body = f.read()
         self.assertNotIn("vecchio", body)
         self.assertIn("nuovo", body)
+
+    def test_nothing_is_lost_while_another_instance_prunes(self):
+        script = ("import sys; sys.path.insert(0, sys.argv[1]); import leak_guard; leak_guard.PRUNE_BYTES = 2000\n"
+                  "g = leak_guard.LeakGuard(*sys.argv[2:5])\n"
+                  "for i in range(300): g.record('#secret', f'{sys.argv[5]}{i} said')\n")
+        repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        writers = [subprocess.Popen([sys.executable, "-c", script, repo, NET1, self.reserved, self.store, who])
+                   for who in "ab"]
+        for w in writers:
+            self.assertEqual(w.wait(60), 0)
+        with open(self.store) as f:
+            said = [line.rstrip("\n").split("\t")[-1] for line in f]
+        self.assertEqual(sorted(said), sorted(f"{who}{i} said" for who in "ab" for i in range(300)))
 
 
 if __name__ == "__main__":

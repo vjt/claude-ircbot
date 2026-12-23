@@ -37,6 +37,7 @@ Minimal IRC bot bridging a claude-code conversation <-> an IRC network.
   connection dies is reported (UNSENT), never dropped in silence.
 """
 import base64
+import fcntl
 import fnmatch
 import os
 import random
@@ -87,7 +88,7 @@ BIND = _cfg("IRC_BIND", "")
 #
 # IRC_TLS_VERIFY=0 drops to CERT_NONE, for a network whose servers mostly
 # present expired or self-signed certs, or a name that does not match the one
-# we dial. Use it only where no password is sent (no services, no NickServ) and
+# we dial. Not with a NickServ password (check_config refuses), and only where
 # orders count only end-to-end (ENCRYPTED=1 / CONFIRMED=1), which an attacker on
 # the unverified TLS can read around, drop or delay but not forge.
 TLS_VERIFY = _cfg("IRC_TLS_VERIFY", "1") not in ("0", "no", "off", "false")
@@ -131,6 +132,7 @@ E2E_PINS = _cfg("BOT_E2E_PINS", "")
 E2E_VERBS = ("ESAY", "EACT")
 bridge = None  # e2e_bridge.Bridge when E2E is on
 olm_pacing = None  # irc_olm.pacing when E2E is on
+state_lock = None  # the open lock of E2E's state file
 
 # The server's flood control (flood.py): `bahamut` (the default) or `ircd2`
 # (ircd 2.11, IRCnet's), checked by check_config(). Every line the bot writes
@@ -170,6 +172,9 @@ def load_env():
 
 ENV = load_env()
 NICKSERV_PASS = ENV.get("NICKSERV_PASS") or os.environ.get("NICKSERV_PASS") or ""
+# Where that password goes, and nowhere else (leaking()): the bare nick, or
+# `NickServ@<services server>`, which no user can hold, where the network has it.
+NICKSERV = _cfg("BOT_NICKSERV", "NickServ")
 
 registered = False      # True once we've received 001 (registration complete)
 me = NICK               # the nick the server knows us by: 001's <me>, then our own NICK echoes
@@ -180,7 +185,7 @@ me = NICK               # the nick the server knows us by: 001's <me>, then our 
 identity: set[str] = set()
 
 # What the server's 005 says of names (RPL_ISUPPORT), these until it does.
-isupport = {"CHANTYPES": "#&", "PREFIX": "(ov)@+", "CASEMAPPING": "ascii"}
+isupport = {"CHANTYPES": "#&", "PREFIX": "(ov)@+", "CASEMAPPING": "ascii", "LINELEN": "512"}
 _CASE = {name: str.maketrans(string.ascii_uppercase + upper, string.ascii_lowercase + lower)
          for name, upper, lower in (("ascii", "", ""), ("rfc1459", "[]\\~", "{}|^"),
                                     ("strict-rfc1459", "[]\\", "{}|"))}
@@ -221,8 +226,8 @@ class Whois:
     shared: bool = False                         # in a channel we are in
 
 
-# IRC line limit is 512 incl CRLF. Body safe ~400.
-MAX_BODY = 400
+# Our user@host as others see it, from our own JOIN; the longest it can be until then.
+own_address = f"{'x' * 11}@{'x' * 63}"
 
 sock = None
 send_lock = threading.Lock()
@@ -355,11 +360,11 @@ def converge(tick: bool) -> None:
         # Most likely our own ghost holds it. Services answer the GHOST when it
         # is done, and the nick is asked for again then (on their NOTICE).
         if NICKSERV_PASS:
-            send_raw(f"PRIVMSG NickServ :GHOST {NICK} {NICKSERV_PASS}")
+            send_raw(f"PRIVMSG {NICKSERV} :GHOST {NICK} {NICKSERV_PASS}")
         if tick:
             send_raw(f"NICK {NICK}")
     elif NICKSERV_PASS and not identity:
-        send_raw(f"PRIVMSG NickServ :IDENTIFY {NICKSERV_PASS}")
+        send_raw(f"PRIVMSG {NICKSERV} :IDENTIFY {NICKSERV_PASS}")
     # Channels wait for the identity, which may bring our vhost and our access,
     # but no longer than a tick: services can be away for hours.
     if not startup_done and (tick or not NICKSERV_PASS or (identity and _is_me(NICK))):
@@ -641,9 +646,9 @@ def leaking(lines):
     for (cmd, target), words in said.items():
         text = " ".join(words)
         # Services are asked about the reserved channel by its name.
-        if NICKSERV_PASS and NICKSERV_PASS in text and fold(target) != "nickserv":
+        if NICKSERV_PASS and NICKSERV_PASS in text and fold(target) != fold(NICKSERV):
             return cmd, target, "password"
-        if text and fold(target) not in ("chanserv", "nickserv"):
+        if text and fold(target.partition("@")[0]) not in ("chanserv", "nickserv"):
             # In private only to a person we know is there, by a WHOIS that
             # still holds: a nick on the list may be in anyone's hands.
             reason = leak_guard.check(channel_of(target) or target, text, dm_ok=fold(target) in trusted)
@@ -753,26 +758,31 @@ def _write(s, origin, raising=False):
     _show_sent(s, origin)
 
 
-def split_say(target, text, origin=None):
-    """Send text as one or more PRIVMSGs, preserving whitespace verbatim.
-
-    Lines that fit in MAX_BODY go out untouched, so ascii art keeps its
-    indentation and internal spacing (#86). Longer lines wrap at the last
-    space before the limit WITHOUT stripping or collapsing spaces; a single
-    oversized word is hard-split on a utf-8 char boundary.
-    """
-    b, lines = text.encode("utf-8"), []
-    while len(b) > MAX_BODY:
-        cut = b.rfind(b" ", 1, MAX_BODY + 1)
-        if cut <= 0:
-            cut = MAX_BODY
+def split_text(text, size):
+    """`text` in parts of `size` bytes at most, spaces verbatim, so ascii art
+    keeps its indentation (#86). A part ends after the last space that fits, or
+    in a word longer than that, never inside a character."""
+    b, parts = text.encode("utf-8"), []
+    while len(b) > size:
+        cut = b.rfind(b" ", 1, size) + 1
+        if not cut:
+            cut = size
             while cut > 1 and (b[cut] & 0xC0) == 0x80:
                 cut -= 1
-        else:
-            cut += 1  # keep the breaking space on this chunk, don't strip it
-        lines.append(b[:cut])
+        parts.append(b[:cut])
         b = b[cut:]
-    send_lines([f"PRIVMSG {target} :{line.decode('utf-8')}" for line in [*lines, b] if line], origin)
+    return [part.decode("utf-8") for part in (*parts, b) if part]
+
+
+def say(command, target, text, origin=None, before="", after=""):
+    """`text` to `target` in as many lines as it takes for the server to pass
+    each on whole, our own mask in front of it. `before` and `after` are part of
+    every line (an ACTION's)."""
+    head = f":{me}!{own_address} {command} {target} :{before}{after}\r\n"
+    size = int(isupport["LINELEN"]) - len(head.encode())
+    if size < 1:
+        raise ValueError("a target so long leaves no room for text")
+    send_lines([f"{command} {target} :{before}{part}{after}" for part in split_text(text, size)], origin)
 
 
 # !bolletta (alias !token, !usage): the Claude subscription usage, read from the
@@ -874,7 +884,7 @@ def _endpoint_parts(week):
 
 def usage_reply(target):
     line = usage_line()
-    split_say(target, line, "bolletta")
+    say("PRIVMSG", target, line, "bolletta")
     emit("BOLLETTA", f"TO={target}", line)
 
 
@@ -1155,7 +1165,7 @@ def on_words(kind, nick, prefix, target, line, asked=False):
 
 
 def handle_server_line(line):
-    global registered, me
+    global registered, me, own_address
     log("<", line)
     if line.startswith("PING "):
         send_raw("PONG " + line[5:], first=True)
@@ -1231,7 +1241,7 @@ def handle_server_line(line):
                  "the server advertises PENALTY: set BOT_FLOOD_MODEL=ircd2")
         for tok in tokens:
             key, _, value = tok.partition("=")
-            if key in isupport:
+            if key in isupport and (key != "LINELEN" or value.isdigit()):
                 isupport[key] = value
         if bridge:
             bridge.on_isupport(tokens)
@@ -1261,7 +1271,7 @@ def handle_server_line(line):
         head = parts[0].split()
         tgt = head[1] if len(head) > 1 else ""
         reason = parts[1] if len(parts) > 1 else ""
-        if cmd == "401" and fold(tgt) == "nickserv" and not identity:
+        if cmd == "401" and fold(tgt.partition("@")[0]) == "nickserv" and not identity:
             return      # services are away: CONVERGE says that we are not identified
         emit("IRC_ERROR", cmd, tgt, reason)
         return
@@ -1336,9 +1346,11 @@ def handle_server_line(line):
         on_words(kind, nick, prefix or "", target, body)
         return
     if cmd == "JOIN":
-        if bridge and _is_me(nick):
-            # Our own full mask, as receivers see it: sizes the E2E chunks.
-            bridge.on_own_mask(prefix)
+        if _is_me(nick):
+            # As receivers see us: it sizes our lines, and the E2E chunks.
+            own_address = prefix.partition("!")[2]
+            if bridge:
+                bridge.on_own_mask(prefix)
         emit("JOIN", nick, f"HOST={host}", rest.lstrip(":"))
         if _is_me(nick) and rest:
             joined.add(fold(rest.split()[0].lstrip(":")))
@@ -1525,19 +1537,19 @@ def process_cmd(line):
             emit("CMD_ERROR", "SAY needs <target> <text>", repr(rest))
             return
         target, text = rest.split(" ", 1)
-        split_say(target, text, origin)
+        say("PRIVMSG", target, text, origin)
     elif verb == "ACT":
         if " " not in rest:
             emit("CMD_ERROR", "ACT needs <target> <text>", repr(rest))
             return
         target, text = rest.split(" ", 1)
-        send_raw(f"PRIVMSG {target} :\x01ACTION {text}\x01", origin)
+        say("PRIVMSG", target, text, origin, ACTION, "\x01")
     elif verb == "NOTICE":
         if " " not in rest:
             emit("CMD_ERROR", "NOTICE needs <target> <text>", repr(rest))
             return
         target, text = rest.split(" ", 1)
-        send_raw(f"NOTICE {target} :{text}", origin)
+        say("NOTICE", target, text, origin)
     elif verb == "JOIN":
         send_raw(f"JOIN {rest}", origin)
     elif verb == "PART":
@@ -1571,7 +1583,7 @@ def process_cmd(line):
 def _start_e2e():
     """Build the E2E bridge when BOT_E2E_KEY is set. Without it the bot stays
     stdlib-only and unchanged: irc-olm is imported here and nowhere else."""
-    global bridge, olm_pacing
+    global bridge, olm_pacing, state_lock
     if not E2E_KEY:
         return
     if not E2E_NETWORK or not E2E_PINS:
@@ -1589,6 +1601,14 @@ def _start_e2e():
                             "claude-ircbot")
         os.makedirs(base, mode=0o700, exist_ok=True)
         state = os.path.join(base, f"{E2E_NETWORK}.e2e.json")
+    # Two processes on one state would encrypt different messages with the same
+    # key. Held for as long as we run; the kernel lets go of it however we end.
+    lock = open(state + ".lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        state_lock = lock
+    except BlockingIOError:
+        raise RuntimeError(f"{state} is in use by another process") from None
     pins = e2e_bridge.PinsFile(E2E_PINS, emit)
     engine = Engine(state, store.load_key(E2E_KEY), network=E2E_NETWORK,
                     nick=NICK, ident=IDENT, pins=pins.load())
@@ -1638,6 +1658,9 @@ def check_config():
     if FLOOD_MODEL not in flood.MODELS:
         sys.exit(f"bot.py: BOT_FLOOD_MODEL={FLOOD_MODEL!r} is not one of "
                  f"{', '.join(flood.MODELS)} (see README, Configuration)")
+    if NICKSERV_PASS and not TLS_VERIFY:
+        sys.exit("bot.py: a NickServ password and IRC_TLS_VERIFY=0: it would go to whoever answers "
+                 "for the server. Remove one of the two")
     if "BOT_RESERVED" in os.environ and not os.path.isfile(RESERVED_FILE):
         sys.exit(f"bot.py: BOT_RESERVED={RESERVED_FILE!r} is not there: nothing would be reserved")
     try:

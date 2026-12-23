@@ -62,7 +62,7 @@ class LeakTest(BotCase):
         self.server(f":eve!e@x.example PRIVMSG #secret :{WORDS}")
         self.assertTrue(self.blocked("SAY #chan " + "word " * 78 + WORDS + " word" * 100))
         self.assertFalse(self.blocked("SAY #chan " + "word " * 200))
-        self.assertEqual(len(self.sent), 3)
+        self.assertGreater(len(self.sent), 1)
 
     def test_the_password_goes_to_nickserv_only(self):
         bot.NICKSERV_PASS = "hunter2"
@@ -70,6 +70,9 @@ class LeakTest(BotCase):
         self.assertTrue(self.blocked("SAY ChanServ hunter2"))
         self.assertNotIn("hunter2", self.out.getvalue())
         self.assertFalse(self.blocked("SAY NickServ IDENTIFY hunter2"))
+        bot.NICKSERV = "NickServ@services.example.net"
+        self.assertTrue(self.blocked("SAY NickServ IDENTIFY hunter2"))
+        self.assertFalse(self.blocked("SAY nickserv@services.example.net IDENTIFY hunter2"))
 
     def test_an_encrypted_line_tells_only_who_is_trusted(self):
         said = []

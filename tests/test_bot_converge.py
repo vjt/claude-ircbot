@@ -94,6 +94,24 @@ class ConvergeTest(BotCase):
         self.assertEqual(self.step(), [IDENTIFY])
         self.assertIn(f"CONVERGE nick={tmp} not-identified missing=#chan,#private", self.stream())
 
+    def test_the_password_goes_where_it_is_told(self):
+        bot.NICKSERV = "NickServ@services.example.net"
+        bot.SERVICES_HOST = "services.example.net"
+        tmp, sent = self.connect_into_our_ghost()
+        self.assertEqual(sent, [GHOST.replace("NickServ", bot.NICKSERV)])
+        self.server(f":NickServ!x@evil.example NOTICE {tmp} :done")
+        self.assertEqual(self.step(), [])
+        self.server(f":NickServ!s@services.example.net NOTICE {tmp} :done")
+        self.assertEqual(self.step(), [f"NICK {bot.NICK}"])
+        self.server(f":{tmp}!c@h NICK :{bot.NICK}")
+        self.assertEqual(self.step(), [IDENTIFY.replace("NickServ", bot.NICKSERV)])
+
+    def test_no_password_over_a_link_nobody_checked(self):
+        bot.TLS_VERIFY = False
+        with self.assertRaises(SystemExit) as cm:
+            bot.check_config()
+        self.assertIn("IRC_TLS_VERIFY", str(cm.exception.code))
+
     def test_without_services_the_nick_comes_back_too(self):
         bot.NICKSERV_PASS = ""
         tmp, sent = self.connect_into_our_ghost()

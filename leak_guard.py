@@ -35,9 +35,9 @@ A person of bot.trust may be told in private, once it is sure who reads: when
 the DM goes encrypted, or the bot knows who holds the nick (bot.py, trust_check).
 """
 
+import fcntl
 import os
 import re
-import threading
 import time
 import unicodedata
 from urllib.parse import unquote
@@ -144,7 +144,6 @@ class LeakGuard:
         self.store_file = store_file
         self.public_file = public_file
         self.now = now
-        self.lock = threading.Lock()
         self._heard = {}    # line of the store -> its shingles, for the lines still fresh
         self.reload()
 
@@ -164,22 +163,21 @@ class LeakGuard:
             return
         line = f"{int(self.now())}\t{self.host}\t{plain(target)}\t" \
                + text.replace("\n", " ").replace("\r", " ") + "\n"
-        with self.lock:
-            with open(self.store_file, "a", encoding="utf-8", errors="replace") as f:
-                f.write(line)
-            if os.path.getsize(self.store_file) > PRUNE_BYTES:
-                self._prune()
-
-    def _prune(self):
-        keep = [ln for ln in self._read_lines() if self._fresh(ln)]
-        tmp = self.store_file + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.writelines(keep)
-        os.replace(tmp, self.store_file)
+        # Locked: every instance writes here, and one of them cuts it short.
+        with open(self.store_file, "a+", encoding="utf-8", errors="replace", newline="\n") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            f.write(line)
+            f.flush()
+            if os.fstat(f.fileno()).st_size > PRUNE_BYTES:
+                f.seek(0)
+                keep = list(filter(self._fresh, f))
+                f.truncate(0)
+                f.writelines(keep)
 
     def _read_lines(self):
         try:
             with open(self.store_file, encoding="utf-8", errors="replace", newline="\n") as f:
+                fcntl.flock(f, fcntl.LOCK_SH)
                 return f.readlines()
         except FileNotFoundError:
             return []       # nothing heard yet
