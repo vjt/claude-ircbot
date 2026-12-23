@@ -225,5 +225,18 @@ class PrivateReplyTest(BotCase):
         self.assertEqual(self.sent, ["PRIVMSG alice :see #secret"])
 
 
+class DmRejectTest(BotCase):
+    def test_a_stranger_is_told_once_and_only_if_it_was_sent(self):
+        bot.offer_raw = lambda s: False
+        self.assertFalse(bot.dm_reject_once("eve"))
+        bot.offer_raw = lambda s: self.sent.append(s) or True
+        self.assertTrue(bot.dm_reject_once("eve"))
+        self.assertFalse(bot.dm_reject_once("Eve"))
+        self.assertEqual(self.sent, [f"NOTICE eve :{bot.DM_REJECT_MSG}"])
+        bot.dm_rejected["eve"] = 0.0                    # hours later
+        self.assertTrue(bot.dm_reject_once("adam"))
+        self.assertEqual(list(bot.dm_rejected), ["adam"])
+
+
 if __name__ == "__main__":
     unittest.main()

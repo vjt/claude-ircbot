@@ -103,6 +103,20 @@ class OutboxTest(unittest.TestCase):
         self.assertEqual(box.due(10.0), [("MODE #c +o cat", None)])
         self.assertIsNone(box.next_at(10.0))
 
+    def test_an_offered_line_goes_at_once_or_not_at_all(self):
+        clock = types.SimpleNamespace(t=0.0)
+        box = flood.Outbox(None, lambda line: 2, flood.Bank(), clock=lambda: clock.t)
+        self.assertTrue(box.offer("NOTICE eve :one"))
+        self.assertFalse(box.offer("NOTICE eve :two"))              # one is still queued
+        self.assertEqual(box.due(0.0), [("NOTICE eve :one", None)])
+        self.assertFalse(box.offer("NOTICE eve :three"))            # the clock is ahead
+        clock.t = 2.0
+        self.assertTrue(box.offer("NOTICE eve :four"))
+        self.assertEqual(box.due(2.0), [("NOTICE eve :four", None)])
+        clock.t = 9.0
+        box.close()
+        self.assertFalse(box.offer("NOTICE eve :five"))
+
     def test_closing_hands_back_first_lines_first(self):
         box = flood.Outbox(None, lambda line: 10, flood.Bank())
         box.put("A")
@@ -366,6 +380,19 @@ class LinkTest(unittest.TestCase):
                          ["CMD_ERROR FIRST takes MODE or KICK only 'PRIVMSG #c :jumping the queue'"])
         self.assertEqual(bot.outbox.close(), [("MODE #c -o intruder", "guard"),
                                               ("MODE #c +o anna", "guard")])
+
+    def test_what_strangers_ask_for_never_delays_us(self):
+        bot.outbox = flood.Outbox(None, bot.line_price, flood.Bank())
+        for i in range(200):
+            bot.handle_server_line(f":n{i}!u@h.example PRIVMSG claude-bot :\x01VERSION\x01")
+            bot.handle_server_line(f":n{i}!u@h.example PRIVMSG claude-bot :\x01PING {i}\x01")
+            bot.handle_server_line(f":n{i}!u@h.example PRIVMSG claude-bot :hello")
+        self.assertEqual(len(bot.dm_rejected), 0)
+        bot.send_raw("PRIVMSG #channel :ours")
+        bot.handle_server_line("PING :irc.example.net")
+        self.assertEqual(bot.outbox.close(), [("PONG :irc.example.net", None),
+                                              ("NOTICE n0 :\x01VERSION claude-code PoC\x01", None),
+                                              ("PRIVMSG #channel :ours", None)])
 
     def test_nothing_is_written_once_the_link_is_down(self):
         written = []

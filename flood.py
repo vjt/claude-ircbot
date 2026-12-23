@@ -157,6 +157,17 @@ class Outbox:
             self._cv.notify_all()
             return True
 
+    def offer(self, line, origin=None):
+        """Queue a line nobody waits for, only if it goes at once: nothing
+        else is queued and the server's clock is not ahead at all. Anybody can
+        ask for such lines, as fast as they like; asking then never delays a
+        line of ours, nor the next one's. False if it was not taken."""
+        with self._cv:
+            now = self._clock()
+            if self._head() or self._writing or self._bank.room_at(0, now, 0) > now:
+                return False
+            return self.put(line, origin)
+
     def due(self, now):
         """Charge and hand back the lines whose turn it is: the first one the
         bank has no room for stops the ones behind it."""

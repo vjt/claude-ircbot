@@ -31,6 +31,7 @@ class BotCase(unittest.TestCase):
                        for n, v in vars(bot).items() if not n.startswith("__")}
         self.sent = []
         bot.send_raw = lambda s, origin=None, first=False: self.sent.append(s)
+        bot.offer_raw = lambda s: self.sent.append(s) or True
         bot.bridge = None
         bot.me = bot.NICK
         bot.trust_rules = [("alice", "*.example.org", "alice"), ("bob", "*.example.org", "bob")]

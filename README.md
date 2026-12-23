@@ -278,6 +278,11 @@ advertises `PENALTY` (ircd 2.11 does) and `BOT_FLOOD_MODEL` is not `ircd2`.
 With encrypted queries on, the bot's lines leave the challenges the reserve
 the E2E pacer keeps for them, and both spend the same clock.
 
+An answer nobody waits for, to a CTCP or to a stranger's private message, is
+sent only when nothing else is queued and the clock is at rest, and is not sent
+at all otherwise: anybody can ask for one, and asking never delays a line of the
+bot. The `PONG` that keeps the connection goes ahead of the queue, like `FIRST`.
+
 A line still queued when the connection ends is reported as `UNSENT <verb>
 TO=<target> WHY=…`, never its text; a line the server refuses as
 `IRC_ERROR 401|404|451` (no such nick, cannot send to channel, not

@@ -505,7 +505,7 @@ SERVICE_NICKS = {
 }
 DM_REJECT_MSG = _cfg("BOT_DM_REJECT", "I only talk in channels, not in private.")
 DM_REJECT_COOLDOWN = 6 * 3600.0
-dm_rejected: dict[str, float] = {}  # nick_lower -> monotonic ts of last auto-reply
+dm_rejected: dict[str, float] = {}  # folded nick -> until when it has had its answer
 dm_lock = threading.Lock()
 
 
@@ -530,19 +530,13 @@ def dm_reject_once(nick):
     An empty BOT_DM_REJECT disables the reply entirely, for a bot that should
     stay silent in private. The DM is still dropped upstream — only the
     outbound rebound is suppressed."""
-    if not DM_REJECT_MSG:
-        return False
-    n = nick.lower()
-    now = time.monotonic()
+    now, key = time.monotonic(), fold(nick)
     with dm_lock:
-        last = dm_rejected.get(n)
-        if last is not None and now - last < DM_REJECT_COOLDOWN:
+        for k in [k for k, until in dm_rejected.items() if until <= now]:
+            del dm_rejected[k]
+        if not DM_REJECT_MSG or key in dm_rejected or not offer_raw(f"NOTICE {nick} :{DM_REJECT_MSG}"):
             return False
-        dm_rejected[n] = now
-        if len(dm_rejected) > 500:
-            for k, ts in sorted(dm_rejected.items(), key=lambda kv: kv[1])[:100]:
-                dm_rejected.pop(k, None)
-    send_raw(f"NOTICE {nick} :{DM_REJECT_MSG}")
+        dm_rejected[key] = now + DM_REJECT_COOLDOWN
     return True
 
 
@@ -608,6 +602,12 @@ def send_raw(s, origin=None, first=False):
     the lines queued without it (the FIFO's FIRST)."""
     if outbox is None or not outbox.put(s, origin, first):
         _unsent(s, origin, "no-link")
+
+
+def offer_raw(s):
+    """Send an answer nobody waits for (to a CTCP, to a stranger's DM) if it can
+    go at once, and say whether it did (flood.Outbox.offer)."""
+    return outbox is not None and outbox.offer(s)
 
 
 def _unsent(line, origin, why):
@@ -1117,7 +1117,7 @@ def handle_server_line(line):
     global registered, ghost_needed, ghost_tries, tmp_nick, me
     log("<", line)
     if line.startswith("PING "):
-        send_raw("PONG " + line[5:])
+        send_raw("PONG " + line[5:], first=True)
         return
 
     m = re.match(r"^(?::(\S+)\s+)?(\S+)(?:\s+(.*))?$", line)
@@ -1299,9 +1299,9 @@ def handle_server_line(line):
         if body.startswith("\x01") and not body.startswith(ACTION):
             kind, ctcp = "CTCP", body.strip("\x01")
             if ctcp.upper() == "VERSION":
-                send_raw(f"NOTICE {nick} :\x01VERSION claude-code PoC\x01")
+                offer_raw(f"NOTICE {nick} :\x01VERSION claude-code PoC\x01")
             elif ctcp.upper().startswith("PING"):
-                send_raw(f"NOTICE {nick} :\x01{ctcp}\x01")
+                offer_raw(f"NOTICE {nick} :\x01{ctcp}\x01")
         elif channel_of(target) and not _is_me(nick):
             _arm_idle(channel_of(target))       # a human line in a tracked channel
         on_words(kind, nick, prefix or "", target, body)
