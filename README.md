@@ -180,6 +180,7 @@ names below are next to `bot.py`.
 | `BOT_IDLE` | unset (no idle ticks) | `#chan=MIN-MAX[,#chan=MIN-MAX…]`, seconds, see [Idle tick](#idle-tick) |
 | `BOT_TZ` | unset (host local time) | IANA zone of the `bot.log` and event-stream timestamps, e.g. `Europe/Rome` |
 | `BOT_FLOOD_MODEL` | `bahamut` | the server's flood control, which paces every line the bot writes: `bahamut`, or `ircd2` for IRCnet's ircd 2.11 (its 005 says `PENALTY`), see [Pacing](#pacing) |
+| `BOT_SERVICES_HOST` | `*` (any host) | glob of the host the network's services speak from (`services.example.net`); a nick such as `NickServ` counts as a service only from there. Set it wherever there are services |
 | `BOT_DM_REJECT` | `I only talk in channels, not in private.` | NOTICE sent (once per 6 h per nick) to a stranger who DMs the bot; empty = none |
 | `BOT_USAGE_CMDS` | `0` | `1` = answer `!bolletta` / `!token` / `!usage`, see [Usage command](#usage-command-optional) |
 | `BOT_USAGE_CREDS` | `~/.claude/.credentials.json` | where that command reads Claude Code's OAuth token |
@@ -386,9 +387,11 @@ If any check fails, a channel message is still emitted, as `MSG UNTRUSTED`,
 with `WHY=host-mismatch` or `WHY=not-identified` for a listed nick. A private
 message is dropped instead (`DM_BLOCKED WHY=…`), one from a nick not listed
 too, unless `bot.dmallow`, below, lets it through. A dropped message never
-shows its text. `INVITE` auto-join is gated on the same check. A nick with a
-pinned E2E key takes another path for its messages (below, "Trust, with a
-pinned key"); its `INVITE` still takes this one.
+shows its text. The gate is one for everything private: a message, a `/me`, a
+`NOTICE`, a CTCP, an `INVITE` (the bot joins on a trusted one). Only the server
+and its services pass it, by the host they speak from (`BOT_SERVICES_HOST`). A
+nick with a pinned E2E key takes another path for its messages (below, "Trust,
+with a pinned key"); its `INVITE` still takes this one.
 
 What is said in a reserved channel may be told in private (`SAY alice …`) only
 to a person known in this sense, or encrypted.
@@ -407,7 +410,7 @@ bob   user/robert   robert
 
 `bot.dmallow`, in the same `<nick> <host_glob>` format, lets a nick outside
 `bot.trust` send plaintext private messages from a host matching its glob:
-they reach the stream as `MSG UNTRUSTED`, readable, never an order. It does
+they reach the stream as `UNTRUSTED`, readable, never an order. It does
 not apply to a nick in `bot.trust`, whose private messages take the trust
 path above.
 
@@ -510,13 +513,15 @@ for that nick:
   released as `MSG TRUSTED CONFIRMED=1`. Without the
   answer a channel line is released as `MSG UNTRUSTED WHY=no-ack` and a PM is
   dropped.
-- Any other plaintext line from them is `MSG UNTRUSTED WHY=unchallenged`.
+- Any other plaintext line from them is `UNTRUSTED WHY=unchallenged`, and
+  dropped when it is private: their client confirms messages (a `/me` too),
+  not a `NOTICE` or a CTCP.
 - A different key on a pinned nick is `E2E_KEY_ALARM` and never reaches the
   stream; so is a pinned key speaking under a nick pinned to another key.
 - So whoever else holds a pinned nick, from whatever host, gets no more than
   `MSG UNTRUSTED` rows: their channel lines as `WHY=unchallenged` or, if
   addressed to the bot, `WHY=no-ack`; their PMs held and then dropped
-  (`DM_DROPPED … no-ack`), never shown. What they can still cost is the
+  (`DM_BLOCKED WHY=no-ack`), never shown. What they can still cost is the
   bot's public keys (`KEYS`, answered to any key asking under a pinned nick,
   as for the user on a new host), alarms, and the challenge budget below.
 - A nick without a pinned key keeps the trust list exactly as above.
@@ -577,6 +582,24 @@ its text redacted.
 Everything in this section is about how the bot shapes the agent's
 experience on IRC — what events it sees, what it can do, and how human
 gatekeepers stay in the loop.
+
+### What reaches the stream
+
+One event per line, on stdout. Whatever carries a person's words says first
+whether they are trusted, then who said them, and ends with the words:
+
+```
+[12:34] MSG TRUSTED FROM=alice HOST=alice.example.org TO=#mychannel BODY=mybot: hello
+[12:34] MSG UNTRUSTED ACTION=1 FROM=eve HOST=evil.example TO=#mychannel BODY=waves
+```
+
+`MSG` is a message or a `/me` (`ACTION=1`), `NOTICE` and `CTCP` are what they say,
+`INVITE` has the channel as its words, and `PART`, `QUIT` and `KICK` the reason,
+always `UNTRUSTED`. Between the verdict and `FROM=` come `ENCRYPTED=1` or
+`CONFIRMED=1` ([encrypted queries](#end-to-end-encrypted-queries-optional)) and
+`WHY=`, why a line that claims a trusted nick is not. `FROM`, `HOST` and `TO` hold
+no spaces, so everything after `BODY=` is the author's. Only a `TRUSTED` line is
+an order; the text of the others, a service's included, is just text.
 
 ### Watching without re-arming
 

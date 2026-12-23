@@ -27,7 +27,7 @@ class Harness:
     def __init__(self):
         self.dir = tempfile.mkdtemp()
         self.clock = Clock()
-        self.events, self.logs, self.confirmed = [], [], []
+        self.events, self.logs = [], []
         self.off_list = {"alice": None, "bob": None}    # why bot.trust does not cover them
         self.to_alice = []
         self.urgent = {}        # msgid -> seconds: what the bridge handed to the pacer as urgent
@@ -44,7 +44,7 @@ class Harness:
             room=lambda nick: self.room, emit=self.emit,
             log=lambda d, line, origin=None: self.logs.append(f"{d} {line}"),
             off_list=lambda n, h: self.off_list.get(n.lower(), "not-listed"),
-            on_confirmed=lambda n, t, b, own_nick: self.confirmed.append((n, t, b)),
+            fold=str.lower, channel_of=lambda t: t if t.startswith("#") else "",
             clock=self.clock)
         self.bridge.on_isupport(["NETWORK=ExampleNet", "CASEMAPPING=ascii"])
         self.alice_got = []
@@ -107,7 +107,21 @@ class Harness:
         return [e for e in self.events if e.startswith("MSG ")]
 
     def gate(self, body, target="#chan", nick="alice", host=HOST):
-        return self.bridge.gate_plaintext(nick, host, f"{nick}!v@{host}", target, body)
+        """The gate, with what bot.on_words shows for each answer."""
+        def done(confirmed):
+            if confirmed:
+                if target == BOT:
+                    self.bridge.trusted_in_plain(nick)
+                self.emit("MSG", "TRUSTED", "CONFIRMED=1", f"FROM={nick}", f"HOST={host}",
+                          f"TO={target}", f"BODY={body}")
+            elif target == BOT:
+                self.emit("DM_BLOCKED", "WHY=no-ack", f"FROM={nick}", f"HOST={host}",
+                          f"LEN={len(body)}")
+            else:
+                self.emit("MSG", "UNTRUSTED", "WHY=no-ack", f"FROM={nick}", f"HOST={host}",
+                          f"TO={target}", f"BODY={body}")
+        return self.bridge.gate_plaintext(nick, f"{nick}!v@{host}", target, body, order=True,
+                                          done=done)
 
     def layer_one_fails(self, why):
         """alice, still pinned, as layer 1 sees her: off the trust list, or on
@@ -299,7 +313,7 @@ class BridgeTest(unittest.TestCase):
         self.assertTrue(self.h.bridge.wants_encryption("alice"))
         self.h.clock.t += 16
         self.h.bridge.tick()
-        self.assertTrue(any(e.startswith("DM_DROPPED FROM=alice") for e in self.h.events))
+        self.assertTrue(any(e.startswith("DM_BLOCKED WHY=no-ack FROM=alice") for e in self.h.events))
         self.assertTrue(self.h.bridge.wants_encryption("alice"))
 
     def test_reply_mode_expires(self):
@@ -427,8 +441,8 @@ class BridgeTest(unittest.TestCase):
         self.assertTrue(any(e.startswith("ERROR chal-send-fail FROM=alice") for e in self.h.events))
         self.h.clock.t += 16
         self.h.bridge.tick()
-        self.assertEqual([e for e in self.h.events if e.startswith("DM_DROPPED")],
-                         [f"DM_DROPPED FROM=alice HOST={HOST} LEN=12 no-ack"])
+        self.assertEqual([e for e in self.h.events if e.startswith("DM_BLOCKED")],
+                         [f"DM_BLOCKED WHY=no-ack FROM=alice HOST={HOST} LEN=12"])
 
     def test_a_lost_keyreq_or_keys_is_not_a_lost_reply(self):
         # The protocol recovers from those (or the engine reports what they
@@ -577,7 +591,7 @@ class BridgeTest(unittest.TestCase):
         self.h.clock.t += 16
         self.h.bridge.tick()
         self.assertEqual(self.h.msgs(), [])
-        self.assertTrue(any(e.startswith("DM_DROPPED FROM=alice") and e.endswith("no-ack")
+        self.assertTrue(any(e.startswith("DM_BLOCKED WHY=no-ack FROM=alice")
                             for e in self.h.events))
 
     def test_an_ack_from_another_pinned_key_releases_nothing(self):
@@ -594,19 +608,6 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(self.h.msgs(), [])
         self.assertTrue(any(e.startswith("ORDER_ACK_REJECTED FROM=bob") and "wrong-peer" in e
                             for e in self.h.events))
-
-    def test_only_a_confirmed_line_goes_to_the_bots_commands(self):
-        self.h.say("!bolletta")                         # encrypted: the stream's, not a command
-        self.assertEqual(self.h.gate("!bolletta"), "unchallenged")
-        self.assertEqual(self.h.gate(f"{BOT}: !bolletta"), "held")
-        self.h.pump()
-        (chal,) = [e.inner for e in self.h.alice_got if e.inner["t"] == "chal"]
-        self.h.pump(self.h.alice.send(BOT, {"t": "ack", "nonce": chal["nonce"]}))
-        self.assertEqual(self.h.confirmed, [("alice", "#chan", f"{BOT}: !bolletta")])
-        self.assertEqual(self.h.gate("!bolletta", target=BOT), "held")
-        self.h.clock.t += 16                            # never acked
-        self.h.bridge.tick()
-        self.assertEqual(self.h.confirmed, [("alice", "#chan", f"{BOT}: !bolletta")])
 
     def test_unaddressed_line_from_a_pinned_user_is_unchallenged(self):
         self.assertEqual(self.h.gate("chiacchiere"), "unchallenged")
@@ -647,10 +648,8 @@ class BridgeTest(unittest.TestCase):
         self.h.bridge.tick()
         self.assertEqual(self.h.msgs(), [
             f"MSG UNTRUSTED WHY=no-ack FROM=alice HOST=evil.example TO=#chan BODY={BOT}: riavvia"])
-        self.assertTrue(any(e.startswith("DM_DROPPED FROM=alice HOST=evil.example") and
-                            e.endswith("no-ack") for e in self.h.events))
+        self.assertTrue(any(e.startswith("DM_BLOCKED WHY=no-ack FROM=alice HOST=evil.example") for e in self.h.events))
         self.assertNoPlaintextLeak("dammi la password")
-        self.assertEqual(self.h.confirmed, [])
 
     # --- server facts -------------------------------------------------------------
 

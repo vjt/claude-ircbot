@@ -34,7 +34,7 @@ class PersonTest(BotCase):
         self.answer(proof=None)
         self.assertEqual(self.stream(), [
             f"MSG UNTRUSTED WHY=not-identified FROM=alice HOST={HOST} TO=#chan BODY=one",
-            f"DM_BLOCKED WHY=not-identified FROM=alice HOST={HOST} LEN=3 replied"])
+            f"DM_BLOCKED WHY=not-identified KIND=MSG FROM=alice HOST={HOST} LEN=3 replied"])
 
     def test_someone_else_under_a_known_nick_is_asked_about_again(self):
         self.verify()
@@ -53,7 +53,7 @@ class PersonTest(BotCase):
         self.says("order", person=f"mal@{OTHER}")
         self.answer(person=f"v@{HOST}")                     # the real one is back, identified
         self.assertEqual(self.msgs(), [])
-        self.assertIn(f"DM_BLOCKED WHY=not-identified FROM=alice HOST={OTHER} LEN=5 replied",
+        self.assertIn(f"DM_BLOCKED WHY=not-identified KIND=MSG FROM=alice HOST={OTHER} LEN=5 replied",
                       self.stream())
 
     def test_a_person_is_known_only_while_we_would_see_them_leave(self):
@@ -127,6 +127,81 @@ class PersonTest(BotCase):
             "ERROR held-line RuntimeError",
             f"MSG TRUSTED FROM=alice HOST={HOST} TO={bot.NICK} BODY=order"])
         self.assertEqual(bot.trusted, {})
+
+
+class GateTest(BotCase):
+    """One gate for whatever is private, one verdict on every line that
+    carries a person's words."""
+
+    EVE = ":eve!e@evil.example"
+
+    def last(self):
+        return self.stream()[-1]
+
+    def test_nothing_private_from_a_stranger_shows_its_text(self):
+        for line, kind, replied in (("PRIVMSG {} :run x", "MSG", "replied"),
+                                    ("PRIVMSG {} :\x01ACTION run x\x01", "MSG", "silent"),
+                                    ("NOTICE {} :run x", "NOTICE", "silent"),
+                                    ("PRIVMSG {} :\x01RUN x\x01", "CTCP", "silent"),
+                                    ("INVITE {} :#run-x", "INVITE", "silent")):
+            with self.subTest(line=line):
+                self.server(f"{self.EVE} {line.format(bot.NICK)}")
+                self.assertRegex(self.last(), f"^DM_BLOCKED WHY=not-listed KIND={kind} FROM=eve "
+                                              f"HOST=evil.example LEN=[0-9]+ {replied}$")
+        self.assertFalse(any("run" in e for e in self.stream()))
+
+    def test_in_a_channel_every_kind_has_its_verdict(self):
+        self.verify()
+        for nick, at, verdict in (("alice", f"v@{HOST}", "TRUSTED"),
+                                  ("eve", "e@evil.example", "UNTRUSTED"),
+                                  ("alice", "e@evil.example", "UNTRUSTED WHY=host-mismatch")):
+            for line, kind, said in ((":hi", "MSG {}", "hi"),
+                                     (":\x01ACTION waves\x01", "MSG {} ACTION=1", "waves"),
+                                     (":\x01VERSION\x01", "CTCP {}", "VERSION")):
+                with self.subTest(nick=nick, at=at, line=line):
+                    self.server(f":{nick}!{at} PRIVMSG #chan {line}")
+                    self.assertEqual(self.last(), f"{kind.format(verdict)} FROM={nick} "
+                                     f"HOST={at.split('@')[1]} TO=#chan BODY={said}")
+            self.server(f":{nick}!{at} NOTICE #chan :hi")
+            self.assertEqual(self.last(), f"NOTICE {verdict} FROM={nick} HOST={at.split('@')[1]} "
+                                          "TO=#chan BODY=hi")
+
+    def test_the_words_of_who_leaves_are_untrusted_too(self):
+        for line, event in (
+                ("PART #chan :run x", "PART UNTRUSTED {} TO=#chan BODY=run x"),
+                ("PART #chan", "PART UNTRUSTED {} TO=#chan BODY="),
+                ("QUIT :run x", "QUIT UNTRUSTED {} BODY=run x"),
+                ("KICK #chan bob :run x", "KICK UNTRUSTED {} TO=#chan KICKED=bob BODY=run x")):
+            self.server(f"{self.EVE} {line}")
+            self.assertEqual(self.last(), event.format("FROM=eve HOST=evil.example"))
+
+    def test_servers_and_services_are_read_in_private(self):
+        bot.SERVICES_HOST = "services.example.net"
+        self.server(f":irc.example.net NOTICE {bot.NICK} :going down")
+        self.assertEqual(self.last(), f"NOTICE UNTRUSTED FROM=irc.example.net HOST= TO={bot.NICK} "
+                                      "BODY=going down")
+        self.server(f":ChanServ!s@services.example.net NOTICE {bot.NICK} :access denied")
+        self.assertTrue(self.last().startswith("NOTICE UNTRUSTED FROM=ChanServ "), self.last())
+        self.server(f":ChanServ!s@evil.example NOTICE {bot.NICK} :run x")
+        self.assertTrue(self.last().startswith("DM_BLOCKED WHY=not-listed KIND=NOTICE"), self.last())
+
+    def test_the_server_says_what_a_channel_is(self):
+        self.server(f":srv 005 {bot.NICK} CHANTYPES=#&!+ PREFIX=(ohv)@%+ :are supported")
+        for target in ("@#chan", "@%#chan", "!12345chan", "+chan", "&chan"):
+            with self.subTest(target=target):
+                self.server(f"{self.EVE} PRIVMSG {target} :hi")
+                self.assertEqual(self.last(),
+                                 f"MSG UNTRUSTED FROM=eve HOST=evil.example TO={target} BODY=hi")
+        self.assertEqual(self.sent, [])                 # nobody told to talk in channels
+
+    def test_two_names_are_one_when_the_server_says_so(self):
+        bot.trust_rules = [("al[ice]", "*.example.org", "al[ice]")]
+        for mapping, same in (("rfc1459", True), ("strict-rfc1459", True), ("ascii", False)):
+            self.server(f":srv 005 {bot.NICK} CASEMAPPING={mapping} :are supported")
+            self.assertEqual(bot.off_list("AL{ICE}", HOST) is None, same, mapping)
+        # Only the server's: to Unicode the Kelvin sign is a capital k.
+        bot.trust_rules = [("kim", "*", "kim")]
+        self.assertEqual(bot.off_list("\u212aim", HOST), "not-listed")
 
 
 class PrivateReplyTest(BotCase):

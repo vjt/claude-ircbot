@@ -44,6 +44,7 @@ import re
 import socket
 import ssl
 import stat
+import string
 import sys
 import threading
 import time
@@ -183,6 +184,29 @@ GHOST_RECLAIM_MAX = 5
 tmp_nick = None         # the throwaway nick we fell back to
 me = NICK               # the nick the server knows us by: 001's <me>, then our own NICK echoes
 
+# What the server's 005 says of names (RPL_ISUPPORT), these until it does.
+isupport = {"CHANTYPES": "#&", "PREFIX": "(ov)@+", "CASEMAPPING": "ascii"}
+_CASE = {name: str.maketrans(string.ascii_uppercase + upper, string.ascii_lowercase + lower)
+         for name, upper, lower in (("ascii", "", ""), ("rfc1459", "[]\\~", "{}|^"),
+                                    ("strict-rfc1459", "[]\\", "{}|"))}
+
+
+def fold(name):
+    """A nick or channel as a key: two names are one when the server says so."""
+    return name.translate(_CASE.get(isupport["CASEMAPPING"], _CASE["ascii"]))
+
+
+def channel_of(target):
+    """The channel a line to `target` reaches, "" when it is private. A status
+    prefix before the name (`@#chan`: its ops only) is still that channel."""
+    status = isupport["PREFIX"].partition(")")[2]
+    while target and target[0] not in isupport["CHANTYPES"]:
+        if target[0] not in status:
+            return ""
+        target = target[1:]
+    return target
+
+
 # Trust state (README, "Trust model"). Anyone may hold a nick, so trust goes to
 # the person behind it: the user@host that one WHOIS showed identified to
 # services, and that every line of theirs must carry. It lasts while we share a
@@ -237,7 +261,7 @@ def parse_idle(spec):
             lo, hi = int(lo), int(hi)
         except ValueError:
             lo = hi = -1
-        if not chan.startswith(("#", "&")) or not 0 <= lo <= hi:
+        if chan[:1] not in tuple("#&!+") or not 0 <= lo <= hi:
             raise ValueError(f"BOT_IDLE: bad entry {item!r}, want #chan=MIN-MAX in seconds")
         out[chan.lower()] = (lo, hi)
     return out
@@ -301,12 +325,12 @@ def _startup_lines():
 def _left(chan: str) -> None:
     """We are out of `chan`: whoever we knew there can now leave unseen."""
     with joined_lock:
-        joined.discard(chan.lower())
+        joined.discard(fold(chan))
     trusted.clear()
 
 
 def _is_me(nick: str) -> bool:
-    return nick.lower() in (NICK.lower(), (tmp_nick or "").lower())
+    return fold(nick) in (fold(NICK), fold(tmp_nick or ""))
 
 
 def converge_loop() -> None:
@@ -317,7 +341,7 @@ def converge_loop() -> None:
             continue
         lines = _startup_lines()
         configured = {
-            line.split()[1].lower()
+            fold(line.split()[1])
             for line in lines
             if line.split()[0].upper() == "JOIN" and len(line.split()) > 1
         }
@@ -330,7 +354,7 @@ def converge_loop() -> None:
             last_missing = missing
         for chan in sorted(missing):
             for line in lines:
-                if chan in (tok.lstrip(":").lower() for tok in line.split()[1:]):
+                if chan in (fold(tok.lstrip(":")) for tok in line.split()[1:]):
                     process_cmd(line)
                     time.sleep(0.5)
 
@@ -340,11 +364,6 @@ def emit(kind, *parts):
     # instead of extrapolating elapsed time from turn order. Minutes only;
     # the monitor script's grep (examples/start-monitor.sh) tolerates it.
     print(f"[{_now('%H:%M')}] " + kind + " " + " ".join(str(p) for p in parts), flush=True)
-
-
-def fold(name):
-    """A nick or channel as a key."""
-    return name.lower()
 
 
 def load_trust():
@@ -449,7 +468,7 @@ def on_whois(cmd, args, text):
     elif cmd == "330":      # RPL_WHOISACCOUNT (solanum): <me> <nick> <account>
         answer.accounts.add(fold(args[2]))
     elif cmd == "319":      # RPL_WHOISCHANNELS, each with the status they hold there
-        answer.shared |= any(fold(c.lstrip("@%+")) in joined for c in text.split())
+        answer.shared |= any(fold(channel_of(c)) in joined for c in text.split())
 
 
 def forget(nick):
@@ -457,10 +476,13 @@ def forget(nick):
     trusted.pop(fold(nick), None)
 
 
-# Hard block on private messages from strangers. A written policy alone is not
+# Hard block on what strangers say in private. A written policy alone is not
 # enough: by the time Claude can apply it, the payload is already in its
 # context. Dropping at the bot is the only real filter. The raw line is still
-# in bot.log, so nothing is lost forensically.
+# in bot.log, so nothing is lost forensically. Servers and services pass, a
+# service by its nick and by the host it speaks from: on a network without
+# services, or where they are down, anyone can hold the nick.
+SERVICES_HOST = _cfg("BOT_SERVICES_HOST", "*")
 SERVICE_NICKS = {
     "nickserv", "chanserv", "memoserv", "operserv", "hostserv",
     "botserv", "helpserv", "statserv", "global", "services",
@@ -471,11 +493,16 @@ dm_rejected: dict[str, float] = {}  # nick_lower -> monotonic ts of last auto-re
 dm_lock = threading.Lock()
 
 
-def dm_shown(nick, host, why):
-    """Whether an untrusted private message may be read all the same: ours, a
-    service's, or from a nick outside bot.trust that bot.dmallow names."""
-    n = nick.lower()
-    return (not n or n == NICK.lower() or n in SERVICE_NICKS
+def is_service(nick, host):
+    return nick.lower() in SERVICE_NICKS and fnmatch.fnmatch(host, SERVICES_HOST)
+
+
+def shown_in_private(nick, person, why):
+    """Whether what `nick` says in private may be read without being trusted:
+    a server's line (no user@host), a service's, our own, or one from a nick
+    outside bot.trust that bot.dmallow names."""
+    host = person.rpartition("@")[2]
+    return (not person or is_service(nick, host) or _is_me(nick)
             or (why == "not-listed" and dm_allowed(nick, host)))
 
 
@@ -732,14 +759,13 @@ def bot_command(body, own_nick):
 
 
 def on_trusted_line(nick, target, body, own_nick):
-    """A plaintext line just reached the stream as TRUSTED: straight away,
-    released from its WHOIS hold, or confirmed by the ACK of its challenge
-    (e2e_bridge). The bot's own commands answer here and nowhere else, so
+    """A plaintext line just reached the stream as TRUSTED (on_words). The
+    bot's own commands answer here and nowhere else, so
     they follow the verdict the event line carries. An encrypted DM never
     comes here: the answer would go out in clear. `own_nick` is ours when
     the line was said: a confirmed one may come after we renamed."""
     if USAGE_ON and bot_command(body, own_nick) in USAGE_CMDS:
-        reply_to = target if target.startswith(("#", "&")) else nick
+        reply_to = target if channel_of(target) else nick
         threading.Thread(target=usage_reply, args=(reply_to,), daemon=True).start()
 
 
@@ -978,57 +1004,68 @@ def _sasl_abort(why):
     sys.exit(1)
 
 
-def on_message(nick, prefix, target, body, asked=False):
-    """A PRIVMSG in plain text, from a person. `asked`: it waited for its
-    sender's WHOIS, which has ended (trust_check)."""
+ACTION = "\x01ACTION "
+
+
+def on_words(kind, nick, prefix, target, line, asked=False):
+    """The one way a person's words reach the stream, whatever carried them:
+    `kind` is MSG, CTCP, NOTICE or INVITE (whose words are the channel's
+    name). The event says first whether they are TRUSTED; what is private and
+    is not, is dropped without its text. An ACTION is speech: a MSG, with
+    ACTION=1. `asked`: the line waited for its sender's WHOIS, which has ended
+    (trust_check)."""
     person = prefix.partition("!")[2]
     host = person.rpartition("@")[2]
-    is_dm = not target.startswith(("#", "&"))
-    # Any human line in a tracked channel re-arms the idle timer. Our own
-    # outgoing messages don't reach this path.
-    if target.startswith("#") and nick.lower() != NICK.lower():
-        _arm_idle(target)
-    where = (f"FROM={nick}", f"HOST={host}", f"TO={target}", f"BODY={body}")
-    if bridge:
+    own_nick = me
+    flags, body = [], line
+    if kind == "MSG" and line.startswith(ACTION):
+        flags, body = ["ACTION=1"], line[len(ACTION):].rstrip("\x01")
+    elif kind == "CTCP":
+        body = line.strip("\x01")
+
+    def show(trusted, *proof):
+        emit(kind, "TRUSTED" if trusted else "UNTRUSTED", *proof, *flags,
+             f"FROM={nick}", f"HOST={host}", f"TO={target}", f"BODY={body}")
+
+    def refuse(why):
+        if channel_of(target) or shown_in_private(nick, person, why):
+            show(False, *([] if why == "not-listed" else [f"WHY={why}"]))
+            return
+        # A notice is never answered, a CTCP has its own answer, and who holds
+        # a pinned nick without its key is told nothing.
+        replied = kind == "MSG" and why != "no-ack" and dm_reject_once(nick)
+        emit("DM_BLOCKED", f"WHY={why}", f"KIND={kind}", f"FROM={nick}", f"HOST={host}",
+             f"LEN={len(body)}", "replied" if replied else "silent")
+
+    def accept(*proof):
+        if bridge and kind == "MSG" and not channel_of(target):
+            bridge.trusted_in_plain(nick)       # so is the reply
+        show(True, *proof)
+        if kind == "INVITE":
+            send_raw(f"JOIN {body}")
+        elif kind == "MSG" and not flags:
+            on_trusted_line(nick, target, body, own_nick)
+
+    if bridge and kind != "INVITE":
         # A nick with a pinned key: the key replaces layer 1. Its PM or a line
         # addressed to the bot is challenged whatever its host, bot.trust or
         # services say, and anything else in plain text is UNTRUSTED: a
         # squatter, on any host, gets no more than that. Asked again after a
         # WHOIS: the nick may have been pinned while its line waited.
-        verdict = bridge.gate_plaintext(nick, host, prefix, target, body)
-        if verdict == "held":
-            return                  # until the ACK of a CHAL: e2e_bridge emits it
+        verdict = bridge.gate_plaintext(
+            nick, prefix, target, line, order=kind == "MSG",
+            done=lambda confirmed: accept("CONFIRMED=1") if confirmed else refuse("no-ack"))
         if verdict:
-            emit("MSG", "UNTRUSTED", f"WHY={verdict}", *where)
+            if verdict != "held":
+                refuse(verdict)
             return
-    ok, why = trust_check(nick, person, asked)
-    if why == "pending-whois":
-        hold(nick, lambda: on_message(nick, prefix, target, body, asked=True))
-        return
-    if ok:
-        if bridge and is_dm:
-            bridge.trusted_in_plain(nick)       # so is the reply
-        emit("MSG", "TRUSTED", *where)
-        on_trusted_line(nick, target, body, me)
-        return
-    if is_dm and not dm_shown(nick, host, why):
-        # No BODY: the whole point is that the payload never reaches the stream.
-        emit("DM_BLOCKED", f"WHY={why}", f"FROM={nick}", f"HOST={host}", f"LEN={len(body)}",
-             "replied" if dm_reject_once(nick) else "silent")
-        return
-    emit("MSG", "UNTRUSTED", *([] if why == "not-listed" else [f"WHY={why}"]), *where)
-
-
-def on_invite(nick, prefix, chan, asked=False):
-    person = prefix.partition("!")[2]
-    ok, why = trust_check(nick, person, asked)
-    if why == "pending-whois":
-        hold(nick, lambda: on_invite(nick, prefix, chan, asked=True))
-        return
-    emit("INVITE", nick, f"HOST={person.rpartition('@')[2]}", chan,
-         "trusted" if ok else f"untrusted:{why}")
-    if ok:
-        send_raw(f"JOIN {chan}")
+    trusted, why = trust_check(nick, person, asked)
+    if trusted:
+        accept()
+    elif why == "pending-whois":
+        hold(nick, lambda: on_words(kind, nick, prefix, target, line, asked=True))
+    else:
+        refuse(why)
 
 
 def handle_server_line(line):
@@ -1107,6 +1144,10 @@ def handle_server_line(line):
             # are dearer than bahamut's, and an Excess Flood follows a burst.
             emit("FLOOD_MODEL_MISMATCH", f"MODEL={FLOOD_MODEL}",
                  "the server advertises PENALTY: set BOT_FLOOD_MODEL=ircd2")
+        for tok in tokens:
+            key, _, value = tok.partition("=")
+            if key in isupport:
+                isupport[key] = value
         if bridge:
             bridge.on_isupport(tokens)
         return
@@ -1162,13 +1203,13 @@ def handle_server_line(line):
                 fire_startup("nickserv-ok")
             elif any(k in low for k in ("incorrect", "invalid", "failed", "errata", "errato")):
                 emit("NS_IDENTIFY_FAIL", msg)
-        if nick and nick.lower() != NICK.lower():
-            emit("NOTICE", f"FROM={nick}", f"HOST={host}", f"TO={tgt}", f"BODY={msg}")
+        if nick and not _is_me(nick):
+            on_words("NOTICE", nick, prefix, tgt, msg)
         return
     if cmd == "INVITE":
         parts = rest.split(" :", 1)
         target_chan = parts[1] if len(parts) == 2 else rest.split()[-1]
-        on_invite(nick, prefix or "", target_chan)
+        on_words("INVITE", nick, prefix or "", me, target_chan)
         return
     if cmd == "KICK":
         # rest = "#chan target[ :reason]"
@@ -1177,7 +1218,8 @@ def handle_server_line(line):
         kick_chan = head[0] if head else ""
         kick_target = head[1] if len(head) > 1 else ""
         kick_reason = kick_parts[1] if len(kick_parts) > 1 else ""
-        emit("KICK", nick, f"HOST={host}", kick_chan, kick_target, kick_reason)
+        emit("KICK", "UNTRUSTED", f"FROM={nick}", f"HOST={host}", f"TO={kick_chan}",
+             f"KICKED={kick_target}", f"BODY={kick_reason}")
         forget(kick_target)
         if kick_chan and _is_me(kick_target):
             _left(kick_chan)
@@ -1208,15 +1250,16 @@ def handle_server_line(line):
             # Ciphertext: never the CTCP event, never a plaintext path.
             bridge.on_e2e_line(nick, host, target, body)
             return
-        if body.startswith("\x01") and body.endswith("\x01"):
-            ctcp = body.strip("\x01")
-            emit("CTCP", f"FROM={nick}", f"HOST={host}", f"TO={target}", f"BODY={ctcp}")
+        kind = "MSG"
+        if body.startswith("\x01") and not body.startswith(ACTION):
+            kind, ctcp = "CTCP", body.strip("\x01")
             if ctcp.upper() == "VERSION":
                 send_raw(f"NOTICE {nick} :\x01VERSION claude-code PoC\x01")
             elif ctcp.upper().startswith("PING"):
                 send_raw(f"NOTICE {nick} :\x01{ctcp}\x01")
-            return
-        on_message(nick, prefix or "", target, body)
+        elif channel_of(target) and not _is_me(nick):
+            _arm_idle(channel_of(target))       # a human line in a tracked channel
+        on_words(kind, nick, prefix or "", target, body)
         return
     if cmd == "JOIN":
         if bridge and nick.lower() == me.lower():
@@ -1225,16 +1268,18 @@ def handle_server_line(line):
         emit("JOIN", nick, f"HOST={host}", rest.lstrip(":"))
         if _is_me(nick) and rest:
             with joined_lock:
-                joined.add(rest.split()[0].lstrip(":").lower())
+                joined.add(fold(rest.split()[0].lstrip(":")))
         return
     if cmd == "PART":
-        emit("PART", nick, f"HOST={host}", rest)
+        chan, _, reason = rest.partition(" :")
+        emit("PART", "UNTRUSTED", f"FROM={nick}", f"HOST={host}", f"TO={chan.lstrip(':')}",
+             f"BODY={reason}")
         if _is_me(nick) and rest:
             _left(rest.split()[0].lstrip(":"))
         forget(nick)
         return
     if cmd == "QUIT":
-        emit("QUIT", nick, f"HOST={host}", rest)
+        emit("QUIT", "UNTRUSTED", f"FROM={nick}", f"HOST={host}", f"BODY={rest.removeprefix(':')}")
         forget(nick)
         return
     if cmd == "NICK":
@@ -1343,7 +1388,7 @@ def _e2e_bound(verb, target):
     a SAY/ACT the conversation's reply mode encrypts (e2e_bridge)."""
     return verb in E2E_VERBS or (
         verb in ("SAY", "ACT") and bridge is not None
-        and not target.startswith(("#", "&")) and bridge.wants_encryption(target))
+        and not channel_of(target) and bridge.wants_encryption(target))
 
 
 def _e2e_unescape(text):
@@ -1422,7 +1467,7 @@ def process_cmd(line):
         return
     if verb in ("SAY", "ACT") and bridge and " " in rest:
         target, text = rest.split(" ", 1)
-        if not target.startswith(("#", "&")) and bridge.wants_encryption(target):
+        if not channel_of(target) and bridge.wants_encryption(target):
             # The conversation is encrypted: so is the reply (e2e_bridge).
             bridge.send_text(target, text, action=verb == "ACT", origin=origin)
             return
@@ -1431,7 +1476,7 @@ def process_cmd(line):
         target = rest.split(" ", 1)[0]
         if " " not in rest:
             emit("CMD_ERROR", f"{verb} needs <nick> <text>")
-        elif target.startswith(("#", "&")):
+        elif channel_of(target):
             emit("CMD_ERROR", "e2e-channel", verb, f"TO={target}", "E2E is for queries only")
         elif bridge is None:
             emit("CMD_ERROR", "e2e-off", verb, f"TO={target}", "BOT_E2E_KEY is not set")
@@ -1522,8 +1567,7 @@ def _start_e2e():
         on_lost=lambda nick, msgid, reason: bridge.on_lost(nick, msgid, reason))
     bridge = e2e_bridge.Bridge(
         engine, own_nick=NICK, pins=pins, submit=pacer.submit_all, room=pacer.room, emit=emit,
-        log=log, off_list=off_list,
-        on_confirmed=on_trusted_line)
+        log=log, off_list=off_list, fold=fold, channel_of=channel_of)
     emit("E2E_READY", f"KEY={engine.fingerprint}", f"NETWORK={E2E_NETWORK}")
 
 

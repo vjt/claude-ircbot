@@ -42,8 +42,8 @@ class FakeBridge:
             raise self.raises
         self.calls.append(("send_text", (nick, text), {"action": action, "origin": origin}))
 
-    def gate_plaintext(self, *args):
-        self.calls.append(("gate_plaintext", args, {}))
+    def gate_plaintext(self, *args, **kw):
+        self.calls.append(("gate_plaintext", args, kw))
         return self.verdict
 
 
@@ -526,7 +526,7 @@ class RealBridgeTest(UsageCase):
 
     def test_an_unpinned_listed_nick_from_the_wrong_host_is_blocked_as_before(self):
         bot.handle_server_line(f":bob!l@evil.example PRIVMSG {bot.NICK} :ciao")
-        self.assertIn("DM_BLOCKED WHY=host-mismatch FROM=bob HOST=evil.example LEN=4 replied",
+        self.assertIn("DM_BLOCKED WHY=host-mismatch KIND=MSG FROM=bob HOST=evil.example LEN=4 replied",
                       self.stream())
         bot.handle_server_line(f":bob!l@evil.example PRIVMSG #chan :{bot.NICK}: !bolletta")
         self.assertIn(f"MSG UNTRUSTED WHY=host-mismatch FROM=bob HOST=evil.example TO=#chan "

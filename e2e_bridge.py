@@ -43,7 +43,6 @@ import re
 import threading
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
 
 from irc_olm import framing
 from irc_olm.engine import (SENT_MAX, AckOk, AckRejected, ChallengeExpired, Dropped, KeyAlarm,
@@ -53,20 +52,6 @@ from irc_olm.pins import PinsError, load_pins, pins_writable
 # How long a conversation stays "encrypted" for replies after the last
 # encrypted DM, so a SAY to that nick goes out encrypted too.
 REPLY_MODE_TTL = 3600.0
-
-
-@dataclass
-class _Held:
-    target: str
-    nick: str
-    host: str
-    body: str
-    is_pm: bool
-    own_nick: str        # ours when it was challenged: the nick the line named
-
-
-def _fold(nick: str) -> str:
-    return framing.fold(nick)
 
 
 def _one_line(text: str) -> str:
@@ -83,7 +68,7 @@ def _one_line(text: str) -> str:
 class PinsFile:
     """The operator's pins file. Read, never written; reloaded on change.
 
-    `keys` is what it says, folded nick -> Ed25519 key: "the key pinned to
+    `keys` is what it says, nick -> Ed25519 key: "the key pinned to
     this nick" for the bridge. engine.pinned() is NOT that: past the
     configured nicks it answers for wherever a pinned key last spoke (irc-olm
     keeps it to route replies to a renamed peer, in the state file), and a
@@ -134,8 +119,7 @@ class PinsFile:
         return pins
 
     def _loaded(self, pins: dict[str, str]) -> None:
-        # parse_pins accepts one spelling per key, the engine's own.
-        self.keys = {_fold(nick): key for nick, key in pins.items()}
+        self.keys = pins
         self._emit("E2E_PINS_LOADED", f"N={len(pins)}")
         if pins_writable(self.path):
             self._emit("E2E_PINS_WRITABLE", f"PATH={self.path}",
@@ -143,8 +127,8 @@ class PinsFile:
 
 
 class Bridge:
-    def __init__(self, engine, *, own_nick, pins, submit, room, emit, log, off_list,
-                 on_confirmed, clock=time.monotonic):
+    def __init__(self, engine, *, own_nick, pins, submit, room, emit, log, off_list, fold,
+                 channel_of, clock=time.monotonic):
         self.engine = engine
         self.own_nick = own_nick
         self._pins = pins                # PinsFile
@@ -155,11 +139,12 @@ class Bridge:
         self._emit = emit
         self._log = log                  # (direction, line, origin)
         self._off_list = off_list        # (nick, host) -> why bot.trust does not cover it, or None
-        self._on_confirmed = on_confirmed  # (nick, target, body, own_nick): a line its ACK released TRUSTED
+        self._fold = fold                # a nick as a key, by the server's casemapping
+        self._channel_of = channel_of    # target -> the channel it reaches, "" for a query
         self._clock = clock
         self._lock = threading.RLock()
         self.network_token = ""          # 005 NETWORK=, the CHAL `network` field
-        self._held: dict[str, _Held] = {}
+        self._held: dict[str, object] = {}  # nonce -> what to call with whether it was confirmed
         self._reply_mode: dict[str, float] = {}
         # The text messages handed to the pacer (msgids): the only ones whose
         # loss after queueing is a lost reply. As many as the engine keeps
@@ -208,7 +193,7 @@ class Bridge:
 
     def on_e2e_line(self, nick: str, host: str, target: str, body: str) -> None:
         """A PRIVMSG body framing.is_e2e() recognised. Never a plaintext path."""
-        if target.startswith(("#", "&")):
+        if self._channel_of(target):
             self._emit("E2E_DROPPED", f"FROM={nick}", f"HOST={host}", f"TO={target}",
                        "REASON=channel")
             return
@@ -233,30 +218,31 @@ class Bridge:
                 # would then get keys.
                 self._emit("E2E_DROPPED", f"FROM={nick}", f"HOST={host}", "REASON=unpinned-nick")
                 return
-            self._hosts[_fold(nick)] = host
+            self._hosts[self._fold(nick)] = host
             self.dispatch(self.engine.receive(nick, body))
 
     # --- plaintext orders ------------------------------------------------------
 
-    def gate_plaintext(self, nick: str, host: str, prefix: str, target: str, body: str
-                       ) -> str | None:
-        """Called for every plaintext PRIVMSG, before layer 1 is consulted.
+    def gate_plaintext(self, nick: str, prefix: str, target: str, line: str, *, order: bool,
+                       done) -> str | None:
+        """Called for every plaintext line, before layer 1 is consulted.
 
         Returns None when the nick has no pinned key (layer 1 decides),
-        "held" when the line waits for an ACK (the bridge emits it later),
-        "unchallenged" when it must be shown UNTRUSTED because plain text
-        alone never counts for a pinned nick. A PM is never "unchallenged"."""
-        is_pm = not target.startswith(("#", "&"))
+        "held" when the line waits for an ACK (`done` is called then, with
+        whether it came), "unchallenged" when plain text is all it is, which
+        never counts for a pinned nick. `order`: the line is one its author's
+        client can confirm, a PRIVMSG."""
         with self._lock:
             if self._pinned_key(nick) is None:
                 return None
-            if not (is_pm or self._addressed.search(body)):
+            if (not order or self.engine.pinned(nick) is None
+                    or self._channel_of(target) and not self._addressed.search(line)):
                 return "unchallenged"
             # Pins change only in tick(), under this same lock: the nick is
             # still pinned here, so challenge() cannot raise NotPinnedError.
             ch, res = self.engine.challenge(nick, network=self.network_token, channel=target,
-                                            sender_mask=prefix, line=body.encode("utf-8"))
-            self._held[ch.nonce] = _Held(target, nick, host, body, is_pm, self.own_nick)
+                                            sender_mask=prefix, line=line.encode("utf-8"))
+            self._held[ch.nonce] = done
             try:
                 self.dispatch(res)
             except Exception as e:
@@ -264,24 +250,27 @@ class Bridge:
                 # still ends once, when its challenge expires (no-ack); raising
                 # would make the caller end it a second time.
                 self._emit("ERROR", "chal-send-fail", f"FROM={nick}", repr(e))
-            self._emit("ORDER_HELD", f"FROM={nick}", f"HOST={host}", f"TO={target}",
-                       f"LEN={len(body)}")
+            self._emit("ORDER_HELD", f"FROM={nick}", f"HOST={prefix.rpartition('@')[2]}",
+                       f"TO={target}", f"LEN={len(line)}")
             return "held"
 
     def trusted_in_plain(self, nick: str) -> None:
-        """bot.py released a plaintext PM from a nick without a pin as TRUSTED
-        (layer 1): the conversation is in plain text, and so is the reply."""
+        """bot.py released a plaintext PM as TRUSTED, by layer 1 or confirmed:
+        the conversation is in plain text, and so is the reply. One that is
+        not trusted changes nothing, or holding the nick would be enough to
+        turn the reply to the real user into plain text."""
         with self._lock:
-            self._reply_mode.pop(_fold(nick), None)
+            self._reply_mode.pop(self._fold(nick), None)
 
     # --- outbound ------------------------------------------------------------------
 
     def _pinned_key(self, nick: str) -> str | None:
-        return self._pins.keys.get(_fold(nick))
+        return next((key for pinned, key in self._pins.keys.items()
+                     if self._fold(pinned) == self._fold(nick)), None)
 
     def wants_encryption(self, nick: str) -> bool:
         with self._lock:
-            at = self._reply_mode.get(_fold(nick))
+            at = self._reply_mode.get(self._fold(nick))
             return at is not None and self._clock() - at < REPLY_MODE_TTL
 
     def send_text(self, nick: str, text: str, *, action: bool, origin) -> None:
@@ -363,13 +352,13 @@ class Bridge:
         if isinstance(e, Received):
             self._on_received(e)
         elif isinstance(e, AckOk):
-            self._release(e.challenge.nonce, confirmed=True)
+            self._release(e.challenge.nonce, True)
         elif isinstance(e, ChallengeExpired):
-            self._release(e.challenge.nonce, confirmed=False, why="no-ack")
+            self._release(e.challenge.nonce, False)
         elif isinstance(e, AckRejected):
             self._emit("ORDER_ACK_REJECTED", f"FROM={e.nick}", f"REASON={e.reason}")
         elif isinstance(e, KeyAlarm):
-            self._emit("E2E_KEY_ALARM", f"FROM={e.nick}", f"HOST={self._hosts.get(_fold(e.nick), '')}",
+            self._emit("E2E_KEY_ALARM", f"FROM={e.nick}", f"HOST={self._hosts.get(self._fold(e.nick), '')}",
                        f"PINNED={e.pinned}", f"PRESENTED={e.presented}")
         elif isinstance(e, Replayed):
             self._emit("E2E_REPLAYED", f"FROM={e.nick}")
@@ -388,7 +377,7 @@ class Bridge:
         if kind not in ("text", "action") or not isinstance(body, str):
             return  # chal / unknown: nothing for the stream
         body = _one_line(body)
-        nick, host = e.nick, self._hosts.get(_fold(e.nick), "")
+        nick, host = e.nick, self._hosts.get(self._fold(e.nick), "")
         self._log("*", f"E2E MSG from {nick} ({len(body.encode())} bytes)", None)
         pinned = self._pinned_key(nick)
         if pinned != e.peer.master:
@@ -405,27 +394,11 @@ class Bridge:
         # The pinned key, under its own nick: that is the proof, and layer 1
         # (host, bot.trust, services) has no say.
         extra = ["ENCRYPTED=1"] + (["ACTION=1"] if kind == "action" else [])
-        self._reply_mode[_fold(nick)] = self._clock()
+        self._reply_mode[self._fold(nick)] = self._clock()
         self._emit("MSG", "TRUSTED", *extra, f"FROM={nick}", f"HOST={host}",
                    f"TO={self.own_nick}", f"BODY={body}")
 
-    def _release(self, nonce: str, *, confirmed: bool, why: str = "") -> None:
-        h = self._held.pop(nonce, None)
-        if h is None:
-            return
-        if confirmed and h.is_pm:
-            # A plaintext PM confirmed from the session: the conversation is
-            # in plain text now, and so is the reply. An unconfirmed one
-            # changes nothing, or holding the nick would be enough to turn
-            # the reply to the real user into plain text.
-            self._reply_mode.pop(_fold(h.nick), None)
-        if confirmed:
-            self._emit("MSG", "TRUSTED", "CONFIRMED=1", f"FROM={h.nick}", f"HOST={h.host}",
-                       f"TO={h.target}", f"BODY={h.body}")
-            self._on_confirmed(h.nick, h.target, h.body, h.own_nick)
-        elif h.is_pm:
-            self._emit("DM_DROPPED", f"FROM={h.nick}", f"HOST={h.host}", f"LEN={len(h.body)}",
-                       why)
-        else:
-            self._emit("MSG", "UNTRUSTED", f"WHY={why}", f"FROM={h.nick}", f"HOST={h.host}",
-                       f"TO={h.target}", f"BODY={h.body}")
+    def _release(self, nonce: str, confirmed: bool) -> None:
+        done = self._held.pop(nonce, None)
+        if done:
+            done(confirmed)
